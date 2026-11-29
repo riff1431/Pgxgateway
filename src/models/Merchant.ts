@@ -183,6 +183,7 @@ export interface IMerchant extends Document {
   // Merchant Payout & Settlement Receiving Destination
   payoutSettings?: {
     preferredMethod?: 'crypto_usdc' | 'bank_swift'
+    autoPayoutEnabled?: boolean
     cryptoUsdc?: {
       address: string
       network: string
@@ -199,14 +200,19 @@ export interface IMerchant extends Document {
     updatedAt?: Date
   }
 
-  // Daily Disbursements / Deposit History (Sent by Admin)
+  // Daily Disbursements / Deposit History (Sent by Admin or Auto-Payout)
   payoutHistory?: Array<{
     payoutId: string
     amount: number
     method: 'crypto_usdc' | 'bank_swift'
     destination: string
     reference: string
-    status: 'completed' | 'pending'
+    status: 'completed' | 'pending' | 'processing' | 'failed'
+    provider?: 'manual' | 'nowpayments'
+    externalBatchId?: string
+    externalWithdrawalId?: string
+    currency?: string
+    txHash?: string
     notes?: string
     adminName?: string
     depositedAt: Date
@@ -545,9 +551,10 @@ const MerchantSchema = new Schema<IMerchant>(
         enum: ['crypto_usdc', 'bank_swift'],
         default: 'crypto_usdc',
       },
+      autoPayoutEnabled: { type: Boolean, default: true },
       cryptoUsdc: {
         address: { type: String, trim: true, default: '' },
-        network: { type: String, trim: true, default: 'ERC-20' },
+        network: { type: String, trim: true, default: 'Polygon' },
       },
       bankSwift: {
         beneficiaryName: { type: String, trim: true, default: '' },
@@ -561,7 +568,7 @@ const MerchantSchema = new Schema<IMerchant>(
       updatedAt: { type: Date },
     },
 
-    // Daily Disbursements / Deposit History (Sent by Admin)
+    // Daily Disbursements / Deposit History (Sent by Admin or NOWPayments)
     payoutHistory: [
       {
         payoutId: { type: String, required: true },
@@ -569,7 +576,12 @@ const MerchantSchema = new Schema<IMerchant>(
         method: { type: String, enum: ['crypto_usdc', 'bank_swift'], default: 'crypto_usdc' },
         destination: { type: String, default: '' },
         reference: { type: String, default: '' },
-        status: { type: String, enum: ['completed', 'pending'], default: 'completed' },
+        status: { type: String, enum: ['completed', 'pending', 'processing', 'failed'], default: 'completed' },
+        provider: { type: String, enum: ['manual', 'nowpayments'], default: 'manual' },
+        externalBatchId: { type: String, default: '' },
+        externalWithdrawalId: { type: String, default: '' },
+        currency: { type: String, default: '' },
+        txHash: { type: String, default: '' },
         notes: { type: String, default: '' },
         adminName: { type: String, default: '' },
         depositedAt: { type: Date, default: Date.now },

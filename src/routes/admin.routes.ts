@@ -22,6 +22,9 @@ import {
   getAdminTransactions,
   getSuperAdminAnalytics,
   markMerchantPayout,
+  verifyAdminNowPaymentsPayout,
+  getAdminNowPaymentsBalance,
+  triggerAdminAutoPayoutCycle,
   createResellerTenant,
   getSuperAdminResellersList,
   updateResellerStatus,
@@ -69,6 +72,9 @@ router.get('/transactions', getAdminTransactions)
 router.post('/transactions/reconcile-pending', platformAdminOnly, handleReconcilePendingTransactions)
 router.get('/super-analytics', superAdminOnly, getSuperAdminAnalytics)
 router.post('/merchants/:merchantId/payout', markMerchantPayout)
+router.post('/payouts/:batchId/verify', superAdminOnly, verifyAdminNowPaymentsPayout)
+router.get('/payouts/nowpayments-balance', superAdminOnly, getAdminNowPaymentsBalance)
+router.post('/payouts/run-auto-cycle', superAdminOnly, triggerAdminAutoPayoutCycle)
 
 // Super Admin Multi-Tenant Reseller Provisioning & Management
 router.get('/super-resellers', superAdminOnly, getSuperAdminResellersList)

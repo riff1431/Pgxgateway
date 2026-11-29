@@ -495,9 +495,9 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
       }
     })
 
-    // Calculate total completed daily deposits/payouts sent to merchant
+    // Calculate total completed or in-flight payouts sent to merchant
     const totalDeposited = (merchant.payoutHistory || []).reduce(
-      (sum, p) => sum + (p.status === 'completed' ? p.amount || 0 : 0),
+      (sum, p) => (p.status === 'completed' || p.status === 'processing' || p.status === 'pending' ? sum + (p.amount || 0) : sum),
       0
     )
 

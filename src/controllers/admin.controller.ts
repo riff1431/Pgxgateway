@@ -15,6 +15,12 @@ import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.serv
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { triggerManualSubscriptionCycle } from '../services/cron.service.js'
 import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
+import {
+  createNowPaymentsPayout,
+  getNowPaymentsCustodyBalance,
+  runAutomatedNowPaymentsPayoutCycle,
+  verifyNowPaymentsPayout,
+} from '../services/nowpayments.service.js'
 import { bridgeToConfigKey, getEnabledBridgesForMerchant, sanitizeGatewayConfigs } from '../utils/gatewayRules.js'
 
 // Admin / Reseller / Super Admin Login
@@ -1594,11 +1600,21 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
   }
 }
 
-// Disburse / Record Manual Payout to a Sub-Merchant (Daily Deposit)
+// Disburse / Record Manual or NOWPayments Live Crypto Payout to a Sub-Merchant
 export async function markMerchantPayout(req: Request, res: Response, next: NextFunction) {
   try {
     const merchantId = String(req.params.merchantId)
-    const { amount, method, destination, reference, notes, adminName } = req.body
+    const {
+      amount,
+      method,
+      destination,
+      reference,
+      notes,
+      adminName,
+      useNowPayments,
+      currency,
+      verificationCode,
+    } = req.body
 
     const merchant = await Merchant.findById(merchantId)
     if (!merchant) {
@@ -1613,12 +1629,59 @@ export async function markMerchantPayout(req: Request, res: Response, next: Next
     const payoutMethod: 'crypto_usdc' | 'bank_swift' =
       method === 'bank_swift' ? 'bank_swift' : 'crypto_usdc'
     const payoutId = `PAYOUT_${Date.now().toString().slice(-6)}_${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+    const resolvedDestination =
+      String(destination || '').trim() ||
+      (payoutMethod === 'crypto_usdc'
+        ? merchant.payoutSettings?.cryptoUsdc?.address
+        : merchant.payoutSettings?.bankSwift?.ibanOrAccountNumber) ||
+      ''
+
+    let provider: 'manual' | 'nowpayments' = 'manual'
+    let status: 'completed' | 'pending' | 'processing' | 'failed' = 'completed'
+    let externalBatchId = ''
+    let externalWithdrawalId = ''
+    let resolvedCurrency = ''
+    let resolvedReference = String(reference || '').trim() || 'Daily Settlement Wire/USDC'
+    let requires2FAVerification = false
+
+    if (useNowPayments && payoutMethod === 'crypto_usdc') {
+      if (!resolvedDestination) {
+        return res.status(400).json({
+          success: false,
+          message: 'Recipient crypto wallet address is required for NOWPayments payout.',
+        })
+      }
+
+      const npRes = await createNowPaymentsPayout({
+        address: resolvedDestination,
+        amount: payoutAmount,
+        currency: typeof currency === 'string' ? currency : undefined,
+        network: merchant.payoutSettings?.cryptoUsdc?.network,
+        uniqueExternalId: payoutId,
+      })
+
+      provider = 'nowpayments'
+      externalBatchId = npRes.batchId
+      externalWithdrawalId = npRes.withdrawalId
+      resolvedCurrency = npRes.currency
+      resolvedReference = npRes.batchId || payoutId
+      status = npRes.status.toUpperCase() === 'FINISHED' ? 'completed' : 'processing'
+
+      if (verificationCode && String(verificationCode).trim() && externalBatchId) {
+        await verifyNowPaymentsPayout(externalBatchId, String(verificationCode).trim())
+      } else if (npRes.status.toUpperCase() === 'CREATING') {
+        requires2FAVerification = true
+      }
+    }
 
     // Deduct from balance
     if (!merchant.balance) {
       merchant.balance = { grossVolume: 0, netBalance: 0, totalFeesPaid: 0, pendingPayout: 0 }
     }
-    merchant.balance.netBalance = Math.max(0, (merchant.balance.netBalance || 0) - payoutAmount)
+    merchant.balance.netBalance = Math.max(
+      0,
+      Math.round(((merchant.balance.netBalance || 0) - payoutAmount) * 100) / 100
+    )
     merchant.balance.pendingPayout = 0
 
     // Append to payoutHistory
@@ -1630,9 +1693,13 @@ export async function markMerchantPayout(req: Request, res: Response, next: Next
       payoutId,
       amount: payoutAmount,
       method: payoutMethod,
-      destination: destination || (payoutMethod === 'crypto_usdc' ? merchant.payoutSettings?.cryptoUsdc?.address : merchant.payoutSettings?.bankSwift?.ibanOrAccountNumber) || '',
-      reference: reference || 'Daily Settlement Wire/USDC',
-      status: 'completed' as const,
+      destination: resolvedDestination,
+      reference: resolvedReference,
+      status,
+      provider,
+      externalBatchId,
+      externalWithdrawalId,
+      currency: resolvedCurrency,
       notes: notes || '',
       adminName: adminName || 'Settlement Desk',
       depositedAt: new Date(),
@@ -1642,16 +1709,74 @@ export async function markMerchantPayout(req: Request, res: Response, next: Next
     await merchant.save()
 
     emitToMerchant(merchantId, WS_EVENTS.NEW_NOTIFICATION, {
-      title: 'Daily Deposit Sent & Confirmed',
-      message: `A settlement deposit of $${payoutAmount.toFixed(2)} has been sent via ${payoutMethod === 'crypto_usdc' ? 'Crypto USDC' : 'Bank SWIFT Wire'}. Ref: ${reference || 'N/A'}.`,
+      title: provider === 'nowpayments' ? 'Crypto Payout Dispatched' : 'Daily Deposit Sent & Confirmed',
+      message:
+        provider === 'nowpayments'
+          ? `A crypto payout of $${payoutAmount.toFixed(2)} (${resolvedCurrency.toUpperCase()}) has been initiated to ${resolvedDestination}. Ref: ${resolvedReference}.`
+          : `A settlement deposit of $${payoutAmount.toFixed(2)} has been sent via ${payoutMethod === 'crypto_usdc' ? 'Crypto USDC' : 'Bank SWIFT Wire'}. Ref: ${resolvedReference}.`,
       type: 'payment',
       priority: 'high',
     })
 
     res.status(200).json({
       success: true,
-      message: `Deposit of $${payoutAmount.toFixed(2)} recorded successfully for ${merchant.legalName || merchant.fullName}.`,
+      message:
+        provider === 'nowpayments'
+          ? `NOWPayments payout of $${payoutAmount.toFixed(2)} (${resolvedCurrency.toUpperCase()}) initiated${requires2FAVerification ? ' — enter 2FA code if verification is required.' : '.'}`
+          : `Deposit of $${payoutAmount.toFixed(2)} recorded successfully for ${merchant.legalName || merchant.fullName}.`,
       data: payoutRecord,
+      requires2FAVerification,
+      batchId: externalBatchId || undefined,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function verifyAdminNowPaymentsPayout(req: Request, res: Response, next: NextFunction) {
+  try {
+    const batchId = String(req.params.batchId || '').trim()
+    const { verificationCode } = req.body
+    if (!batchId || !verificationCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'batchId and verificationCode are required.',
+      })
+    }
+
+    const result = await verifyNowPaymentsPayout(batchId, String(verificationCode).trim())
+    return res.status(200).json({
+      success: true,
+      message: 'NOWPayments payout batch verified successfully.',
+      data: result,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function getAdminNowPaymentsBalance(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const balances = await getNowPaymentsCustodyBalance()
+    return res.status(200).json({
+      success: true,
+      data: balances,
+    })
+  } catch (error: any) {
+    return res.status(400).json({
+      success: false,
+      message: error?.message || 'Unable to load NOWPayments Custody balance.',
+    })
+  }
+}
+
+export async function triggerAdminAutoPayoutCycle(_req: Request, res: Response, next: NextFunction) {
+  try {
+    const summary = await runAutomatedNowPaymentsPayoutCycle()
+    return res.status(200).json({
+      success: true,
+      message: `Evaluated ${summary.evaluatedMerchants} merchants: ${summary.dispatched} dispatched, ${summary.skipped} skipped.`,
+      data: summary,
     })
   } catch (error) {
     next(error)

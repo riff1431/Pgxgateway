@@ -87,6 +87,25 @@ function serializeOnePaySettings(onePay?: ISystemConfig['onePay']) {
   }
 }
 
+function serializeNowPaymentsSettings(np?: ISystemConfig['nowPayments']) {
+  return {
+    apiKey: maskSecretValue(np?.apiKey),
+    publicKey: np?.publicKey || '',
+    ipnSecret: maskSecretValue(np?.ipnSecret),
+    email: np?.email || '',
+    password: np?.password ? '••••••••' : '',
+    hasApiKey: Boolean(np?.apiKey),
+    hasIpnSecret: Boolean(np?.ipnSecret),
+    hasPassword: Boolean(np?.password),
+    ipnCallbackUrl: np?.ipnCallbackUrl || 'https://api.pgxgateway.com/api/v1/webhooks/nowpayments',
+    defaultCurrency: np?.defaultCurrency || 'usdcmatic',
+    autoPayoutEnabled: Boolean(np?.autoPayoutEnabled),
+    minAutoPayoutUSD: np?.minAutoPayoutUSD ?? 10,
+    enabled: Boolean(np?.enabled),
+    isConfigured: Boolean(np?.isConfigured),
+  }
+}
+
 export async function getPlatformSettings(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const config = await getOrCreateSystemConfig()
@@ -116,6 +135,7 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
           mode: config.stripe?.mode || 'test',
         },
         onePay: serializeOnePaySettings(config.onePay),
+        nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
           btcAddress: config.cryptoWallets?.btcAddress || '3DyMA7VZavn4iA4m4scrjMHJyaEn1XRmaz',
           usdcEthAddress: config.cryptoWallets?.usdcEthAddress || '0x4520FBE6d418c1bAcE97A1E517e5Be2d78eb9598',
@@ -276,6 +296,62 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       config.onePay.isConfigured = Boolean(config.onePay.liveApiKey || config.onePay.testApiKey)
     }
 
+    if (req.body.nowPayments) {
+      const incoming = req.body.nowPayments as Record<string, unknown>
+      if (!config.nowPayments) {
+        config.nowPayments = {
+          apiKey: '',
+          publicKey: '',
+          ipnSecret: '',
+          email: '',
+          password: '',
+          ipnCallbackUrl: 'https://api.pgxgateway.com/api/v1/webhooks/nowpayments',
+          defaultCurrency: 'usdcmatic',
+          autoPayoutEnabled: false,
+          minAutoPayoutUSD: 10,
+          enabled: false,
+          isConfigured: false,
+        }
+      }
+
+      const secretFields = ['apiKey', 'ipnSecret', 'password'] as const
+      for (const field of secretFields) {
+        const rawVal = incoming[field]
+        if (typeof rawVal === 'string') {
+          const trimmed = rawVal.trim()
+          if (trimmed && !trimmed.includes('...') && !trimmed.includes('••••')) {
+            config.nowPayments[field] = trimmed
+          }
+        }
+      }
+
+      if (typeof incoming.publicKey === 'string') {
+        config.nowPayments.publicKey = incoming.publicKey.trim()
+      }
+      if (typeof incoming.email === 'string' && incoming.email.trim()) {
+        config.nowPayments.email = incoming.email.trim().toLowerCase()
+      }
+      if (typeof incoming.ipnCallbackUrl === 'string' && incoming.ipnCallbackUrl.trim()) {
+        config.nowPayments.ipnCallbackUrl = incoming.ipnCallbackUrl.trim()
+      }
+      if (typeof incoming.defaultCurrency === 'string' && incoming.defaultCurrency.trim()) {
+        config.nowPayments.defaultCurrency = incoming.defaultCurrency.trim().toLowerCase()
+      }
+      if (typeof incoming.enabled === 'boolean') {
+        config.nowPayments.enabled = incoming.enabled
+      }
+      if (typeof incoming.autoPayoutEnabled === 'boolean') {
+        config.nowPayments.autoPayoutEnabled = incoming.autoPayoutEnabled
+      }
+      if (incoming.minAutoPayoutUSD !== undefined && !isNaN(Number(incoming.minAutoPayoutUSD))) {
+        config.nowPayments.minAutoPayoutUSD = Math.max(1, Number(incoming.minAutoPayoutUSD))
+      }
+
+      config.nowPayments.isConfigured = Boolean(
+        config.nowPayments.apiKey && config.nowPayments.email && config.nowPayments.password
+      )
+    }
+
     await config.save()
 
     return res.status(200).json({
@@ -294,6 +370,7 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
           mode: config.stripe?.mode || 'test',
         },
         onePay: serializeOnePaySettings(config.onePay),
+        nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
     })
   } catch (error) {

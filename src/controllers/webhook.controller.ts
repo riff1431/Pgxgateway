@@ -12,6 +12,7 @@ import { Notification } from '../models/Notification.js'
 import { constructWebhookEvent } from '../services/stripe.service.js'
 import { emitToAdmins, emitToMerchant, emitToReseller, WS_EVENTS } from '../services/socket.service.js'
 import { getOnePayDbConfig, getOnePayPayment, verifyOnePayWebhookSignature } from '../services/onepay.service.js'
+import { getNowPaymentsDbConfig, verifyNowPaymentsIpnSignature } from '../services/nowpayments.service.js'
 import { resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
@@ -1112,6 +1113,99 @@ export async function handleOnePayWebhook(req: Request, res: Response): Promise<
     res.status(200).json({ received: true, status: resolvedStatus || eventName || 'acknowledged' })
   } catch (err: any) {
     console.error('[1pay Webhook] Unhandled processing error:', err)
+    res.status(500).json({ error: 'Internal webhook handler error' })
+  }
+}
+
+/**
+ * Webhook endpoint for NOWPayments Mass Payout IPN status callbacks.
+ * Verifies x-nowpayments-sig (HMAC-SHA512 over recursively sorted JSON) using MongoDB SystemConfig.
+ */
+export async function handleNowPaymentsWebhook(req: Request, res: Response): Promise<void> {
+  try {
+    const { nowPayments } = await getNowPaymentsDbConfig()
+    const ipnSecret = nowPayments?.ipnSecret || ''
+    const signature = (req.headers['x-nowpayments-sig'] as string | undefined) || ''
+    const payload = (req.body || {}) as Record<string, unknown>
+
+    if (!verifyNowPaymentsIpnSignature(payload, signature, ipnSecret)) {
+      console.warn('[NOWPayments Webhook] Rejected invalid or missing x-nowpayments-sig signature.')
+      res.status(400).json({ error: 'Invalid NOWPayments IPN signature' })
+      return
+    }
+
+    const withdrawalId = String(payload.id || '').trim()
+    const batchId = String(payload.batch_withdrawal_id || '').trim()
+    const uniqueExternalId = String(payload.unique_external_id || payload.extra_id || '').trim()
+    const statusRaw = String(payload.status || '').toUpperCase()
+    const txHash = String(payload.hash || '').trim()
+
+    if (!withdrawalId && !batchId && !uniqueExternalId) {
+      res.status(200).json({ received: true, acknowledged: true })
+      return
+    }
+
+    const orClauses: Record<string, unknown>[] = []
+    if (withdrawalId) orClauses.push({ 'payoutHistory.externalWithdrawalId': withdrawalId })
+    if (batchId) orClauses.push({ 'payoutHistory.externalBatchId': batchId })
+    if (uniqueExternalId) orClauses.push({ 'payoutHistory.payoutId': uniqueExternalId })
+
+    const merchant = await Merchant.findOne({ $or: orClauses })
+    if (!merchant || !merchant.payoutHistory) {
+      res.status(200).json({ received: true, ignored: true, reason: 'Payout record not found' })
+      return
+    }
+
+    const record = merchant.payoutHistory.find(
+      (p) =>
+        (withdrawalId && p.externalWithdrawalId === withdrawalId) ||
+        (uniqueExternalId && p.payoutId === uniqueExternalId) ||
+        (batchId && p.externalBatchId === batchId)
+    )
+
+    if (!record) {
+      res.status(200).json({ received: true, ignored: true, reason: 'Matching payout item not found' })
+      return
+    }
+
+    const prevStatus = record.status
+    if (statusRaw === 'FINISHED') {
+      record.status = 'completed'
+      if (txHash) {
+        record.txHash = txHash
+        record.reference = txHash
+      }
+      await merchant.save()
+
+      if (prevStatus !== 'completed') {
+        emitToMerchant(String(merchant._id), WS_EVENTS.NEW_NOTIFICATION, {
+          title: 'Crypto Payout Confirmed On-Chain',
+          message: `Your crypto payout of $${record.amount.toFixed(2)} has been confirmed.${txHash ? ` TxID: ${txHash}` : ''}`,
+          type: 'payment',
+          priority: 'high',
+        })
+      }
+    } else if (statusRaw === 'FAILED' || statusRaw === 'REJECTED') {
+      record.status = 'failed'
+      record.notes = `${record.notes ? `${record.notes} | ` : ''}NOWPayments status: ${statusRaw}`
+      // Restore merchant netBalance once if transitioning from non-failed state
+      if (prevStatus !== 'failed') {
+        if (!merchant.balance) {
+          merchant.balance = { grossVolume: 0, netBalance: 0, totalFeesPaid: 0, pendingPayout: 0 }
+        }
+        merchant.balance.netBalance = Math.round(((merchant.balance.netBalance || 0) + record.amount) * 100) / 100
+      }
+      await merchant.save()
+    } else if (statusRaw === 'SENDING' || statusRaw === 'PROCESSING' || statusRaw === 'WAITING' || statusRaw === 'CREATING') {
+      if (record.status !== 'completed') {
+        record.status = 'processing'
+        await merchant.save()
+      }
+    }
+
+    res.status(200).json({ received: true, payoutId: record.payoutId, status: record.status })
+  } catch (err: any) {
+    console.error('[NOWPayments Webhook] Unhandled error:', err)
     res.status(500).json({ error: 'Internal webhook handler error' })
   }
 }
