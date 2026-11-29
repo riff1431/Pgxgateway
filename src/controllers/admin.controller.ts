@@ -15,6 +15,7 @@ import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.serv
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { triggerManualSubscriptionCycle } from '../services/cron.service.js'
 import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
+import { bridgeToConfigKey, getEnabledBridgesForMerchant, sanitizeGatewayConfigs } from '../utils/gatewayRules.js'
 
 // Admin / Reseller / Super Admin Login
 export async function adminLogin(req: Request, res: Response, next: NextFunction) {
@@ -2060,9 +2061,9 @@ export async function chargeMerchantSubscriptionDirect(req: AdminRequest, res: R
 export async function updateMerchantBridge(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const { id } = req.params
-    const { assignedBridge } = req.body
+    const { assignedBridge, gatewayConfigs } = req.body
 
-    if (!VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
+    if (assignedBridge !== undefined && !VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid bridge profile. Must be "marketplace", "leads", or "1pay".',
@@ -2090,15 +2091,59 @@ export async function updateMerchantBridge(req: AdminRequest, res: Response, nex
       })
     }
 
-    merchant.assignedBridge = assignedBridge
+    if (gatewayConfigs !== undefined) {
+      const sanitized = sanitizeGatewayConfigs(gatewayConfigs)
+      if (!sanitized) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid gatewayConfigs payload.',
+        })
+      }
+
+      const enabledCount = [sanitized.marketplace?.enabled, sanitized.leads?.enabled, sanitized.onepay?.enabled].filter(
+        Boolean
+      ).length
+
+      if (enabledCount === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'At least one payment gateway must remain enabled for the merchant.',
+        })
+      }
+
+      merchant.gatewayConfigs = sanitized
+      merchant.markModified('gatewayConfigs')
+
+      // Keep primary assignedBridge synced with an enabled bridge
+      const preferredPrimary =
+        assignedBridge && VALID_BRIDGE_PROFILES.includes(assignedBridge)
+          ? assignedBridge
+          : merchant.assignedBridge || 'marketplace'
+      const preferredKey = bridgeToConfigKey(preferredPrimary)
+      if (sanitized[preferredKey]?.enabled) {
+        merchant.assignedBridge = preferredPrimary
+      } else {
+        const firstEnabled = getEnabledBridgesForMerchant(merchant)[0]?.id || 'marketplace'
+        merchant.assignedBridge = firstEnabled
+      }
+    } else if (assignedBridge) {
+      merchant.assignedBridge = assignedBridge
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide assignedBridge or gatewayConfigs to update merchant routing.',
+      })
+    }
+
     await merchant.save()
 
     res.status(200).json({
       success: true,
-      message: `Merchant bridge successfully updated to ${assignedBridge}.`,
+      message: `Merchant gateway routing updated successfully (primary: ${merchant.assignedBridge}).`,
       data: {
         merchantId: merchant._id,
         assignedBridge: merchant.assignedBridge,
+        gatewayConfigs: merchant.gatewayConfigs,
       },
     })
   } catch (error) {

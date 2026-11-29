@@ -2,6 +2,22 @@ import mongoose, { Document, Schema } from 'mongoose'
 import bcrypt from 'bcryptjs'
 import crypto from 'crypto'
 
+export interface IMerchantGatewayRule {
+  enabled: boolean
+  label?: string
+  feeRate?: number
+  fixedFeeCents?: number
+  holdDays?: number
+  reserveRate?: number
+  reserveDays?: number
+}
+
+export interface IMerchantGatewayConfigs {
+  marketplace?: IMerchantGatewayRule
+  leads?: IMerchantGatewayRule
+  onepay?: IMerchantGatewayRule
+}
+
 export interface IMerchant extends Document {
   // Account Information (Step 1)
   fullName: string
@@ -85,6 +101,7 @@ export interface IMerchant extends Document {
   resellerId?: string
   role?: 'sub_merchant' | 'reseller' | 'super_admin'
   assignedBridge?: 'marketplace' | 'leads' | '1pay'
+  gatewayConfigs?: IMerchantGatewayConfigs
   apiKey?: string
   webhookUrl?: string
   webhookSecret?: string
@@ -341,6 +358,35 @@ const MerchantSchema = new Schema<IMerchant>(
       enum: ['marketplace', 'leads', '1pay'],
       default: 'marketplace',
       index: true,
+    },
+    gatewayConfigs: {
+      marketplace: {
+        enabled: { type: Boolean },
+        label: { type: String, trim: true },
+        feeRate: { type: Number, min: 0, max: 100 },
+        fixedFeeCents: { type: Number, min: 0, max: 10000 },
+        holdDays: { type: Number, min: 0, max: 365 },
+        reserveRate: { type: Number, min: 0, max: 100 },
+        reserveDays: { type: Number, min: 0, max: 365 },
+      },
+      leads: {
+        enabled: { type: Boolean },
+        label: { type: String, trim: true },
+        feeRate: { type: Number, min: 0, max: 100 },
+        fixedFeeCents: { type: Number, min: 0, max: 10000 },
+        holdDays: { type: Number, min: 0, max: 365 },
+        reserveRate: { type: Number, min: 0, max: 100 },
+        reserveDays: { type: Number, min: 0, max: 365 },
+      },
+      onepay: {
+        enabled: { type: Boolean },
+        label: { type: String, trim: true },
+        feeRate: { type: Number, min: 0, max: 100 },
+        fixedFeeCents: { type: Number, min: 0, max: 10000 },
+        holdDays: { type: Number, min: 0, max: 365 },
+        reserveRate: { type: Number, min: 0, max: 100 },
+        reserveDays: { type: Number, min: 0, max: 365 },
+      },
     },
     apiKey: {
       type: String,

@@ -3,6 +3,9 @@ import crypto from 'node:crypto'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { Merchant } from '../models/Merchant.js'
 import { PaymentLink } from '../models/PaymentLink.js'
+import { ResellerConfig } from '../models/ResellerConfig.js'
+import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
+import { getEnabledBridgesForMerchant } from '../utils/gatewayRules.js'
 import { executeBridgeCheckoutForMerchant } from './checkout.controller.js'
 
 const SUPPORTED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD'])
@@ -161,8 +164,17 @@ export async function getPublicPaymentLink(req: Request, res: Response, next: Ne
     }
 
     const merchant = await Merchant.findById(link.merchantId)
-      .select('refId legalName fullName industry website applicationStatus avatarUrl')
+      .select('refId legalName fullName industry website applicationStatus avatarUrl assignedBridge gatewayConfigs resellerId')
       .lean()
+
+    let resellerDefaultBridge: BridgeProfile | undefined
+    if (merchant && !merchant.assignedBridge && merchant.resellerId) {
+      const resellerCfg = await ResellerConfig.findOne({ resellerId: merchant.resellerId }).select('defaultBridge').lean()
+      if (resellerCfg?.defaultBridge && VALID_BRIDGE_PROFILES.includes(resellerCfg.defaultBridge)) {
+        resellerDefaultBridge = resellerCfg.defaultBridge
+      }
+    }
+    const availableGateways = merchant ? getEnabledBridgesForMerchant(merchant, resellerDefaultBridge) : []
 
     return res.status(200).json({
       success: true,
@@ -183,6 +195,8 @@ export async function getPublicPaymentLink(req: Request, res: Response, next: Ne
             website: merchant.website,
             isVerified: merchant.applicationStatus === 'approved',
             avatarUrl: merchant.avatarUrl,
+            availableGateways,
+            defaultGateway: availableGateways[0]?.id || 'marketplace',
           }
         : null,
     })
@@ -197,7 +211,7 @@ export async function getPublicPaymentLink(req: Request, res: Response, next: Ne
 export async function initiatePaymentLinkCheckout(req: Request, res: Response, next: NextFunction) {
   try {
     const slug = String(req.params.slug || '').trim()
-    const { customerEmail } = req.body || {}
+    const { customerEmail, bridge } = req.body || {}
 
     const link = await PaymentLink.findOne({ slug })
     if (!link) {
@@ -230,6 +244,10 @@ export async function initiatePaymentLinkCheckout(req: Request, res: Response, n
       productName: link.title,
       successUrl,
       cancelUrl,
+      requestedBridge:
+        typeof bridge === 'string' && VALID_BRIDGE_PROFILES.includes(bridge as BridgeProfile)
+          ? (bridge as BridgeProfile)
+          : undefined,
       extraMetadata: {
         paymentLinkId: String(link._id),
         paymentLinkSlug: link.slug,

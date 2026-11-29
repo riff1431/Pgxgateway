@@ -7,6 +7,7 @@ import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
+import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 
 export interface BridgeCheckoutParams {
   amount: number
@@ -17,6 +18,7 @@ export interface BridgeCheckoutParams {
   successUrl: string
   cancelUrl: string
   requestedMode?: string
+  requestedBridge?: BridgeProfile
   extraMetadata?: Record<string, unknown>
 }
 
@@ -131,15 +133,30 @@ export async function executeBridgeCheckoutForMerchant(
   const resellerId = merchant.resellerId || 'admin_root'
   const currency = (params.currency || 'USD').toUpperCase()
 
-  let assignedBridgeKey: BridgeProfile =
-    merchant.assignedBridge && VALID_BRIDGE_PROFILES.includes(merchant.assignedBridge)
-      ? merchant.assignedBridge
-      : 'marketplace'
+  let resellerDefaultBridge: BridgeProfile | undefined
   if (!merchant.assignedBridge) {
     const resellerConfig = await ResellerConfig.findOne({ resellerId })
     if (resellerConfig?.defaultBridge && VALID_BRIDGE_PROFILES.includes(resellerConfig.defaultBridge)) {
-      assignedBridgeKey = resellerConfig.defaultBridge
+      resellerDefaultBridge = resellerConfig.defaultBridge
     }
+  }
+
+  let assignedBridgeKey: BridgeProfile
+  if (params.requestedBridge) {
+    if (!isBridgeAllowedForMerchant(merchant, params.requestedBridge, resellerDefaultBridge)) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          success: false,
+          message: 'Selected payment option is not enabled for this merchant.',
+        },
+      }
+    }
+    assignedBridgeKey = params.requestedBridge
+  } else {
+    const enabledBridges = getEnabledBridgesForMerchant(merchant, resellerDefaultBridge)
+    assignedBridgeKey = enabledBridges[0]?.id || 'marketplace'
   }
 
   const effectiveMode: 'test' | 'live' =
@@ -338,12 +355,21 @@ export async function getMerchantPublicProfile(req: Request, res: Response, next
         ? { $or: [{ refId: cleanRef.toUpperCase() }, { _id: cleanRef }] }
         : { refId: cleanRef.toUpperCase() }
     ).select(
-      'refId legalName fullName industry website applicationStatus avatarUrl'
+      'refId legalName fullName industry website applicationStatus avatarUrl assignedBridge gatewayConfigs resellerId'
     )
 
     if (!merchant) {
       return res.status(404).json({ success: false, message: 'Merchant not found for this Reference ID.' })
     }
+
+    let resellerDefaultBridge: BridgeProfile | undefined
+    if (!merchant.assignedBridge && merchant.resellerId) {
+      const resellerCfg = await ResellerConfig.findOne({ resellerId: merchant.resellerId }).select('defaultBridge')
+      if (resellerCfg?.defaultBridge && VALID_BRIDGE_PROFILES.includes(resellerCfg.defaultBridge)) {
+        resellerDefaultBridge = resellerCfg.defaultBridge
+      }
+    }
+    const availableGateways = getEnabledBridgesForMerchant(merchant, resellerDefaultBridge)
 
     return res.status(200).json({
       success: true,
@@ -354,6 +380,8 @@ export async function getMerchantPublicProfile(req: Request, res: Response, next
         website: merchant.website,
         isVerified: merchant.applicationStatus === 'approved',
         avatarUrl: merchant.avatarUrl,
+        availableGateways,
+        defaultGateway: availableGateways[0]?.id || 'marketplace',
       },
     })
   } catch (error) {
@@ -374,6 +402,7 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       cancelUrl,
       webhookUrl,
       mode: requestedMode,
+      bridge: requestedBridge,
     } = req.body
 
     if (!refId || !amount) {
@@ -435,6 +464,10 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       successUrl: resolvedSuccessUrl,
       cancelUrl: resolvedCancelUrl,
       requestedMode,
+      requestedBridge:
+        typeof requestedBridge === 'string' && VALID_BRIDGE_PROFILES.includes(requestedBridge as BridgeProfile)
+          ? (requestedBridge as BridgeProfile)
+          : undefined,
     })
 
     if (!result.ok) {

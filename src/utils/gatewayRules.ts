@@ -1,0 +1,275 @@
+import type { IMerchant, IMerchantGatewayConfigs, IMerchantGatewayRule } from '../models/Merchant.js'
+import type { IResellerConfig } from '../models/ResellerConfig.js'
+import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
+
+export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay'
+
+export interface PublicGatewayOption {
+  id: BridgeProfile
+  label: string
+  description: string
+}
+
+export interface ResolvedSettlementTerms {
+  platformFeeRate: number
+  resellerFeeRate: number
+  fixedFeeCents: number
+  holdDays: number
+  reserveRate: number
+  reserveDays: number
+  merchantTier: 1 | 2
+}
+
+const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; description: string }> = {
+  marketplace: {
+    label: 'Credit / Debit Card',
+    description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
+  },
+  leads: {
+    label: 'Credit / Debit Card',
+    description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
+  },
+  '1pay': {
+    label: 'Card & Crypto Express',
+    description: 'Pay by Card or Crypto (BTC, USDC, USDT)',
+  },
+}
+
+export function bridgeToConfigKey(bridge: BridgeProfile): GatewayConfigKey {
+  return bridge === '1pay' ? 'onepay' : bridge
+}
+
+export function configKeyToBridge(key: GatewayConfigKey): BridgeProfile {
+  return key === 'onepay' ? '1pay' : key
+}
+
+export function getMerchantGatewayRule(
+  merchant: Pick<IMerchant, 'gatewayConfigs'> | null | undefined,
+  bridge: BridgeProfile
+): IMerchantGatewayRule | undefined {
+  const key = bridgeToConfigKey(bridge)
+  return merchant?.gatewayConfigs?.[key]
+}
+
+/**
+ * Checks if merchant has at least one explicit gateway rule enabled in gatewayConfigs.
+ */
+function hasExplicitGatewayConfig(configs?: IMerchantGatewayConfigs): boolean {
+  if (!configs) return false
+  return Boolean(
+    configs.marketplace?.enabled ||
+      configs.leads?.enabled ||
+      configs.onepay?.enabled
+  )
+}
+
+/**
+ * Returns the ordered list of enabled bridges for a merchant, with the primary bridge first.
+ * Falls back cleanly to merchant.assignedBridge (or resellerDefaultBridge / 'marketplace')
+ * for legacy merchants that have no gatewayConfigs configured yet.
+ */
+export function getEnabledBridgesForMerchant(
+  merchant: Pick<IMerchant, 'assignedBridge' | 'gatewayConfigs'> | null | undefined,
+  resellerDefaultBridge?: BridgeProfile
+): PublicGatewayOption[] {
+  const fallbackPrimary: BridgeProfile =
+    merchant?.assignedBridge && VALID_BRIDGE_PROFILES.includes(merchant.assignedBridge)
+      ? merchant.assignedBridge
+      : resellerDefaultBridge && VALID_BRIDGE_PROFILES.includes(resellerDefaultBridge)
+        ? resellerDefaultBridge
+        : 'marketplace'
+
+  const enabledIds: BridgeProfile[] = []
+
+  if (hasExplicitGatewayConfig(merchant?.gatewayConfigs)) {
+    for (const bridge of VALID_BRIDGE_PROFILES) {
+      const rule = getMerchantGatewayRule(merchant, bridge)
+      if (rule?.enabled) {
+        enabledIds.push(bridge)
+      }
+    }
+  }
+
+  if (enabledIds.length === 0) {
+    enabledIds.push(fallbackPrimary)
+  }
+
+  // Put merchant's primary bridge first when it is among enabled bridges
+  enabledIds.sort((a, b) => {
+    if (a === fallbackPrimary) return -1
+    if (b === fallbackPrimary) return 1
+    return 0
+  })
+
+  return enabledIds.map((id) => {
+    const rule = getMerchantGatewayRule(merchant, id)
+    const defaults = DEFAULT_GATEWAY_PRESENTATION[id]
+    const customLabel = rule?.label?.trim()
+    return {
+      id,
+      label: customLabel || defaults.label,
+      description: defaults.description,
+    }
+  })
+}
+
+export function isBridgeAllowedForMerchant(
+  merchant: Pick<IMerchant, 'assignedBridge' | 'gatewayConfigs'> | null | undefined,
+  requestedBridge: BridgeProfile,
+  resellerDefaultBridge?: BridgeProfile
+): boolean {
+  if (!VALID_BRIDGE_PROFILES.includes(requestedBridge)) return false
+  const enabled = getEnabledBridgesForMerchant(merchant, resellerDefaultBridge)
+  return enabled.some((opt) => opt.id === requestedBridge)
+}
+
+/**
+ * Parses legacy offer strings like "9.0% + $0.30" or "12% + 0.50" into { ratePct, fixedCents }.
+ */
+export function parseOfferRateString(rateStr?: string): { ratePct?: number; fixedCents?: number } {
+  if (!rateStr || typeof rateStr !== 'string') return {}
+  const pctMatch = rateStr.match(/(\d+(?:\.\d+)?)\s*%/)
+  const fixedMatch = rateStr.match(/\+\s*\$?\s*(\d+(?:\.\d+)?|\.\d+)/)
+  const fallbackSingle = !pctMatch ? rateStr.match(/(\d+(?:\.\d+)?)/) : null
+
+  const ratePct = pctMatch
+    ? parseFloat(pctMatch[1])
+    : fallbackSingle
+      ? parseFloat(fallbackSingle[1])
+      : undefined
+  const fixedDollars = fixedMatch ? parseFloat(fixedMatch[1]) : undefined
+  const fixedCents =
+    fixedDollars !== undefined && !isNaN(fixedDollars) && fixedDollars >= 0
+      ? Math.round(fixedDollars * 100)
+      : undefined
+
+  return {
+    ratePct: ratePct !== undefined && !isNaN(ratePct) ? ratePct : undefined,
+    fixedCents,
+  }
+}
+
+/**
+ * Resolves exact settlement terms (fee %, flat cents, hold days, reserve % & days)
+ * for a specific gateway on a merchant, falling back to legacy offer / tier rules.
+ */
+export function resolveGatewaySettlementTerms(
+  merchant: Pick<IMerchant, 'resellerId' | 'offer' | 'gatewayConfigs'>,
+  bridge: BridgeProfile,
+  resellerConfig: Pick<IResellerConfig, 'feeSettings'> | null | undefined,
+  resellerId: string
+): ResolvedSettlementTerms {
+  const isArxoReseller = resellerId === 'ARXO' || String(merchant.resellerId) === 'ARXO'
+  const merchantTier: 1 | 2 = merchant.offer?.tier === 2 ? 2 : 1
+
+  let platformFeeRate = resellerConfig?.feeSettings?.basePlatformFee ?? 9.0
+  let holdDays = 14
+  let reserveRate = 10.0
+  let reserveDays = 60
+
+  if (isArxoReseller) {
+    if (merchantTier === 2) {
+      platformFeeRate = 15.0
+      holdDays = 45
+      reserveRate = 20.0
+      reserveDays = 90
+    } else {
+      platformFeeRate = 9.0
+      holdDays = 14
+      reserveRate = 10.0
+      reserveDays = 60
+    }
+  }
+
+  let merchantConfiguredRate = resellerConfig?.feeSettings?.merchantFeeRate || 12.0
+  let fixedFeeCents = 0
+
+  const parsedOffer = parseOfferRateString(merchant.offer?.rate)
+  if (parsedOffer.ratePct !== undefined && parsedOffer.ratePct >= platformFeeRate) {
+    merchantConfiguredRate = parsedOffer.ratePct
+  }
+  if (parsedOffer.fixedCents !== undefined) {
+    fixedFeeCents = parsedOffer.fixedCents
+  }
+
+  let resellerFeeRate = Math.max(platformFeeRate, merchantConfiguredRate)
+
+  // Apply explicit per-gateway underwriting overrides when configured by Super Admin
+  const rule = getMerchantGatewayRule(merchant, bridge)
+  if (rule) {
+    if (typeof rule.feeRate === 'number' && !isNaN(rule.feeRate) && rule.feeRate >= 0) {
+      resellerFeeRate = Math.min(100, rule.feeRate)
+      // Allow Bridge #3 or custom merchant terms below base platform fee without silent clamping upward
+      platformFeeRate = Math.min(platformFeeRate, resellerFeeRate)
+    }
+    if (typeof rule.fixedFeeCents === 'number' && !isNaN(rule.fixedFeeCents) && rule.fixedFeeCents >= 0) {
+      fixedFeeCents = Math.round(rule.fixedFeeCents)
+    }
+    if (typeof rule.holdDays === 'number' && !isNaN(rule.holdDays) && rule.holdDays >= 0) {
+      holdDays = Math.round(rule.holdDays)
+    }
+    if (typeof rule.reserveRate === 'number' && !isNaN(rule.reserveRate) && rule.reserveRate >= 0) {
+      reserveRate = Math.min(100, rule.reserveRate)
+    }
+    if (typeof rule.reserveDays === 'number' && !isNaN(rule.reserveDays) && rule.reserveDays >= 0) {
+      reserveDays = Math.round(rule.reserveDays)
+    }
+  }
+
+  return {
+    platformFeeRate,
+    resellerFeeRate,
+    fixedFeeCents,
+    holdDays,
+    reserveRate,
+    reserveDays,
+    merchantTier,
+  }
+}
+
+/**
+ * Sanitizes incoming gatewayConfigs payload from Super Admin API.
+ */
+export function sanitizeGatewayConfigs(raw: unknown): IMerchantGatewayConfigs | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const keys: GatewayConfigKey[] = ['marketplace', 'leads', 'onepay']
+  const out: IMerchantGatewayConfigs = {}
+
+  for (const key of keys) {
+    const entry = src[key]
+    if (!entry || typeof entry !== 'object') continue
+    const obj = entry as Record<string, unknown>
+    const rule: IMerchantGatewayRule = {
+      enabled: Boolean(obj.enabled),
+    }
+
+    if (typeof obj.label === 'string' && obj.label.trim()) {
+      rule.label = obj.label.trim().slice(0, 60)
+    }
+    if (obj.feeRate !== undefined && obj.feeRate !== '' && obj.feeRate !== null) {
+      const n = Number(obj.feeRate)
+      if (!isNaN(n)) rule.feeRate = Math.min(100, Math.max(0, n))
+    }
+    if (obj.fixedFeeCents !== undefined && obj.fixedFeeCents !== '' && obj.fixedFeeCents !== null) {
+      const n = Number(obj.fixedFeeCents)
+      if (!isNaN(n)) rule.fixedFeeCents = Math.min(10000, Math.max(0, Math.round(n)))
+    }
+    if (obj.holdDays !== undefined && obj.holdDays !== '' && obj.holdDays !== null) {
+      const n = Number(obj.holdDays)
+      if (!isNaN(n)) rule.holdDays = Math.min(365, Math.max(0, Math.round(n)))
+    }
+    if (obj.reserveRate !== undefined && obj.reserveRate !== '' && obj.reserveRate !== null) {
+      const n = Number(obj.reserveRate)
+      if (!isNaN(n)) rule.reserveRate = Math.min(100, Math.max(0, n))
+    }
+    if (obj.reserveDays !== undefined && obj.reserveDays !== '' && obj.reserveDays !== null) {
+      const n = Number(obj.reserveDays)
+      if (!isNaN(n)) rule.reserveDays = Math.min(365, Math.max(0, Math.round(n)))
+    }
+
+    out[key] = rule
+  }
+
+  return out
+}

@@ -17,6 +17,7 @@ export interface ITransaction extends Document {
   resellerFeeRate: number // e.g. 12.0%
   resellerFeeAmount: number
   resellerFeeCents: number
+  fixedFeeCents?: number
   resellerProfitAmount: number // Spread (resellerFee - platformFee)
   resellerProfitCents: number
   merchantNetAmount: number // Net owed to sub-merchant
@@ -140,6 +141,11 @@ const TransactionSchema = new Schema<ITransaction>(
       type: Number,
       required: true,
       default: 0,
+    },
+    fixedFeeCents: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     resellerProfitAmount: {
       type: Number,

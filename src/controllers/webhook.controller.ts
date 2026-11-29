@@ -12,6 +12,7 @@ import { Notification } from '../models/Notification.js'
 import { constructWebhookEvent } from '../services/stripe.service.js'
 import { emitToAdmins, emitToMerchant, emitToReseller, WS_EVENTS } from '../services/socket.service.js'
 import { getOnePayDbConfig, getOnePayPayment, verifyOnePayWebhookSignature } from '../services/onepay.service.js'
+import { resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -760,48 +761,34 @@ async function settleGatewayTransaction(
   }
 
   const grossCents = Math.round(grossAmount * 100)
+  const activeBridgeProfile: BridgeProfile = detectedBridge || merchant.assignedBridge || 'marketplace'
+  const presentation = resolveBridgePresentation(activeBridgeProfile)
 
-  // Dynamic fee calculation (Tier-aware for ARXO)
-  const isArxoReseller = resellerId === 'ARXO' || String(merchant.resellerId) === 'ARXO'
-  const merchantTier = merchant.offer?.tier === 2 ? 2 : 1
-  let platformFeeRate = resellerConfig?.feeSettings?.basePlatformFee ?? 9.0
-  let holdDays = 14
-  let reserveRate = 10.0
-  let reserveDays = 60
+  // Per-gateway settlement terms (supports independent % + flat cents, hold days, and reserve per bridge)
+  const terms = resolveGatewaySettlementTerms(merchant, activeBridgeProfile, resellerConfig, resellerId)
+  const {
+    platformFeeRate,
+    resellerFeeRate,
+    fixedFeeCents,
+    holdDays,
+    reserveRate,
+    reserveDays,
+    merchantTier,
+  } = terms
 
-  if (isArxoReseller) {
-    if (merchantTier === 2) {
-      platformFeeRate = 15.0
-      holdDays = 45
-      reserveRate = 20.0
-      reserveDays = 90
-    } else {
-      platformFeeRate = 9.0
-      holdDays = 14
-      reserveRate = 10.0
-      reserveDays = 60
-    }
-  }
-
-  let merchantConfiguredRate = resellerConfig?.feeSettings?.merchantFeeRate || 12.0
-  if (merchant.offer?.rate) {
-    const parsedRate = parseFloat(String(merchant.offer.rate).replace(/[^0-9.]/g, ''))
-    if (!isNaN(parsedRate) && parsedRate >= platformFeeRate) {
-      merchantConfiguredRate = parsedRate
-    }
-  }
-
-  const resellerFeeRate = Math.max(platformFeeRate, merchantConfiguredRate)
-  const platformFeeCents = Math.round(grossCents * (platformFeeRate / 100))
+  const platformFeeCents = Math.min(grossCents, Math.round(grossCents * (platformFeeRate / 100)))
   const platformFeeAmount = platformFeeCents / 100
 
-  const resellerFeeCents = Math.round(grossCents * (resellerFeeRate / 100))
+  const resellerFeeCents = Math.min(
+    grossCents,
+    Math.round(grossCents * (resellerFeeRate / 100)) + fixedFeeCents
+  )
   const resellerFeeAmount = resellerFeeCents / 100
 
   const resellerProfitCents = Math.max(0, resellerFeeCents - platformFeeCents)
   const resellerProfitAmount = resellerProfitCents / 100
 
-  const reserveCents = Math.round(grossCents * (reserveRate / 100))
+  const reserveCents = reserveRate > 0 && reserveDays > 0 ? Math.round(grossCents * (reserveRate / 100)) : 0
   const reserveAmount = reserveCents / 100
 
   const merchantNetCents = Math.max(0, grossCents - resellerFeeCents)
@@ -809,11 +796,11 @@ async function settleGatewayTransaction(
 
   const settlementEligibleAt = new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000)
   const rollingReserveReleaseAt = new Date(Date.now() + reserveDays * 24 * 60 * 60 * 1000)
+  const initialSettlementStatus: 'on_hold' | 'available' = holdDays > 0 ? 'on_hold' : 'available'
+  const initialReserveStatus: 'locked' | 'released' = reserveCents > 0 ? 'locked' : 'released'
 
   const txnIdSuffix = crypto.randomBytes(3).toString('hex').toUpperCase()
   const transactionId = `TXN_ECOM_${Date.now().toString().slice(-4)}_${txnIdSuffix}`
-  const activeBridgeProfile: BridgeProfile = detectedBridge || merchant.assignedBridge || 'marketplace'
-  const presentation = resolveBridgePresentation(activeBridgeProfile)
   const cleanOrderNum = String(orderId || '').replace(/\D/g, '').slice(-4) || Date.now().toString().slice(-4)
   const resolvedPaymentRef = `pgx_${cleanOrderNum}`
 
@@ -830,6 +817,7 @@ async function settleGatewayTransaction(
     existingTxn.resellerFeeRate = resellerFeeRate
     existingTxn.resellerFeeAmount = resellerFeeAmount
     existingTxn.resellerFeeCents = resellerFeeCents
+    existingTxn.fixedFeeCents = fixedFeeCents
     existingTxn.resellerProfitAmount = resellerProfitAmount
     existingTxn.resellerProfitCents = resellerProfitCents
     existingTxn.merchantNetAmount = merchantNetAmount
@@ -837,11 +825,11 @@ async function settleGatewayTransaction(
     existingTxn.tier = merchantTier
     existingTxn.settlementHoldDays = holdDays
     existingTxn.settlementEligibleAt = settlementEligibleAt
-    existingTxn.settlementStatus = 'on_hold'
+    existingTxn.settlementStatus = initialSettlementStatus
     existingTxn.rollingReserveRate = reserveRate
     existingTxn.rollingReserveAmount = reserveAmount
     existingTxn.rollingReserveReleaseAt = rollingReserveReleaseAt
-    existingTxn.rollingReserveStatus = 'locked'
+    existingTxn.rollingReserveStatus = initialReserveStatus
     existingTxn.customerEmail = customerEmail || existingTxn.customerEmail
     existingTxn.customerName = customerName || existingTxn.customerName
     existingTxn.orderId = orderId || existingTxn.orderId
@@ -856,6 +844,7 @@ async function settleGatewayTransaction(
     existingTxn.metadata = {
       ...(existingTxn.metadata || {}),
       ...metadata,
+      fixedFeeCents,
       settlement_channel: presentation.settlementChannel,
     }
     await existingTxn.save()
@@ -879,6 +868,7 @@ async function settleGatewayTransaction(
       resellerFeeRate,
       resellerFeeAmount,
       resellerFeeCents,
+      fixedFeeCents,
       resellerProfitAmount,
       resellerProfitCents,
       merchantNetAmount,
@@ -886,11 +876,11 @@ async function settleGatewayTransaction(
       tier: merchantTier,
       settlementHoldDays: holdDays,
       settlementEligibleAt,
-      settlementStatus: 'on_hold',
+      settlementStatus: initialSettlementStatus,
       rollingReserveRate: reserveRate,
       rollingReserveAmount: reserveAmount,
       rollingReserveReleaseAt,
-      rollingReserveStatus: 'locked',
+      rollingReserveStatus: initialReserveStatus,
       status: 'succeeded',
       customerEmail,
       customerName,
@@ -899,6 +889,7 @@ async function settleGatewayTransaction(
       cloakedProductName: cloakedProductName || metadata?.cloakedSku || presentation.cloakedSku,
       metadata: {
         ...metadata,
+        fixedFeeCents,
         settlement_channel: presentation.settlementChannel,
       },
     })
