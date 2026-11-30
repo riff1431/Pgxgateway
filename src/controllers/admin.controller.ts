@@ -123,22 +123,27 @@ export async function adminLogin(req: Request, res: Response, next: NextFunction
         })
       }
 
+      const effectiveRole: 'admin' | 'super_admin' = reseller.role === 'super_admin' ? 'super_admin' : 'admin'
+      const isSuperAdminAccount = effectiveRole === 'super_admin'
+
       const token = signToken({
-        id: reseller.resellerId,
+        id: isSuperAdminAccount ? 'super_admin_root' : reseller.resellerId,
         email: reseller.email || normalizedEmail,
-        role: 'admin',
-        resellerId: reseller.resellerId,
+        role: effectiveRole,
+        resellerId: isSuperAdminAccount ? 'super_admin_root' : reseller.resellerId,
       })
 
       return res.status(200).json({
         success: true,
-        message: 'Reseller administrator authenticated successfully.',
+        message: isSuperAdminAccount
+          ? 'Super Administrator authenticated successfully.'
+          : 'Reseller administrator authenticated successfully.',
         token,
         admin: {
           email: reseller.email || normalizedEmail,
-          role: 'admin',
-          name: reseller.name || 'Reseller Partner',
-          resellerId: reseller.resellerId,
+          role: effectiveRole,
+          name: reseller.name || (isSuperAdminAccount ? 'Super Administrator' : 'Reseller Partner'),
+          ...(isSuperAdminAccount ? {} : { resellerId: reseller.resellerId }),
         },
       })
     }
@@ -1525,7 +1530,7 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
     const [totalMerchants, approvedMerchants, resellers, txnAgg, approvedList] = await Promise.all([
       Merchant.countDocuments(),
       Merchant.countDocuments({ applicationStatus: 'approved' }),
-      ResellerConfig.find().select('resellerId stripe.mode stripe.isConfigured feeSettings totalVolumeProcessed totalPlatformFeesEarned totalResellerProfit updatedAt'),
+      ResellerConfig.find({ role: { $ne: 'super_admin' } }).select('resellerId stripe.mode stripe.isConfigured feeSettings totalVolumeProcessed totalPlatformFeesEarned totalResellerProfit updatedAt'),
       Transaction.aggregate([
         { $match: txnMatch },
         {
@@ -1888,7 +1893,7 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
 // Get All Resellers List (Super Admin Only)
 export async function getSuperAdminResellersList(req: AdminRequest, res: Response, next: NextFunction) {
   try {
-    const resellers = await ResellerConfig.find()
+    const resellers = await ResellerConfig.find({ role: { $ne: 'super_admin' } })
       .select('resellerId name email status stripe.mode stripe.isConfigured feeSettings totalVolumeProcessed totalPlatformFeesEarned totalResellerProfit payoutTerms createdAt')
       .sort({ createdAt: -1 })
 

@@ -62,7 +62,9 @@ export function initSocket(httpServer: HttpServer): Server {
   })
 
   io.on('connection', (socket: AuthenticatedSocket) => {
-    if (socket.role === 'admin' || socket.merchantId === 'admin_root') {
+    const isAdminOrSuperAdmin =
+      socket.role === 'admin' || socket.role === 'super_admin' || socket.merchantId === 'admin_root'
+    if (isAdminOrSuperAdmin) {
       socket.join('admin:desk')
       console.log(`[WebSocket] Admin authenticated: ${socket.merchantEmail} joined room admin:desk`)
     } else if (socket.merchantId) {
@@ -75,7 +77,7 @@ export function initSocket(httpServer: HttpServer): Server {
 
     // Explicit room join request (for fallback or admin login switch)
     socket.on('join:room', (room: string) => {
-      if (room === 'admin:desk' && socket.role !== 'admin' && socket.merchantId !== 'admin_root') {
+      if (room === 'admin:desk' && !isAdminOrSuperAdmin) {
         // Prevent unauthorized join
         return
       }

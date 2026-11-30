@@ -2,6 +2,7 @@ import mongoose, { Document, Schema } from 'mongoose'
 
 export interface IResellerConfig extends Document {
   resellerId: string
+  role?: 'admin' | 'super_admin'
   name?: string
   email?: string
   passwordHash?: string
@@ -37,6 +38,12 @@ const ResellerConfigSchema = new Schema<IResellerConfig>(
       required: true,
       unique: true,
       default: 'admin_root',
+      index: true,
+    },
+    role: {
+      type: String,
+      enum: ['admin', 'super_admin'],
+      default: 'admin',
       index: true,
     },
     name: {
