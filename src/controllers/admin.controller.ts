@@ -1423,12 +1423,18 @@ export async function getAdminTransactions(req: AdminRequest, res: Response, nex
 
     const query = andConditions.length > 0 ? { $and: andConditions } : {}
 
-    const pageNum = Math.max(1, parseInt(page as string, 10) || 1)
-    const limitNum = Math.min(100, Math.max(1, parseInt(limit as string, 10) || 25))
-    const skip = (pageNum - 1) * limitNum
+    const isFetchAll = String(limit).toLowerCase() === 'all' || String(limit) === '0'
+    const pageNum = isFetchAll ? 1 : Math.max(1, parseInt(page as string, 10) || 1)
+    const limitNum = isFetchAll ? 0 : Math.max(1, parseInt(limit as string, 10) || 25)
+    const skip = isFetchAll ? 0 : (pageNum - 1) * limitNum
+
+    const findTxQuery = Transaction.find(query).sort({ createdAt: -1 })
+    if (!isFetchAll) {
+      findTxQuery.skip(skip).limit(limitNum)
+    }
 
     const [transactions, total] = await Promise.all([
-      Transaction.find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum),
+      findTxQuery,
       Transaction.countDocuments(query),
     ])
 
@@ -1476,8 +1482,8 @@ export async function getAdminTransactions(req: AdminRequest, res: Response, nex
       pagination: {
         total,
         page: pageNum,
-        limit: limitNum,
-        totalPages: Math.ceil(total / limitNum),
+        limit: isFetchAll ? total : limitNum,
+        totalPages: isFetchAll ? 1 : Math.max(1, Math.ceil(total / limitNum)),
       },
     })
   } catch (error) {
