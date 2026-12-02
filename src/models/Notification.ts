@@ -10,6 +10,7 @@ export interface INotification extends Document {
   labels: string[]
   priority: 'low' | 'normal' | 'high' | 'urgent'
   isRead: boolean
+  deliveredAt?: Date | null
   readAt?: Date | null
   adminRead?: boolean
   adminReadAt?: Date | null
@@ -66,6 +67,10 @@ const NotificationSchema = new Schema<INotification>(
       type: Boolean,
       default: false,
       index: true,
+    },
+    deliveredAt: {
+      type: Date,
+      default: null,
     },
     readAt: {
       type: Date,

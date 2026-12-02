@@ -137,6 +137,11 @@ export function getIO(): Server {
   return io
 }
 
+export function isRoomConnected(room: string): boolean {
+  if (!io) return false
+  return (io.sockets.adapter.rooms.get(room)?.size ?? 0) > 0
+}
+
 // Real-time helper: Emit event to a specific merchant's private room
 export function emitToMerchant<T = unknown>(merchantId: string, event: string, data: T): void {
   if (!io) return
@@ -168,6 +173,7 @@ export const WS_EVENTS = {
   OFFER_UPDATED: 'offer:updated',
   NEW_NOTIFICATION: 'notification:new',
   NEW_MESSAGE: 'message:new',
+  MESSAGE_DELIVERED: 'message:delivered',
   MESSAGE_READ: 'message:read',
   MESSAGE_LABELS_UPDATED: 'message:labels',
   TRANSACTION_STATUS: 'transaction:status',

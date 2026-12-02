@@ -11,7 +11,7 @@ import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { Invoice } from '../models/Invoice.js'
 import { SetupMessage } from '../models/SetupMessage.js'
-import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.service.js'
+import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { triggerManualSubscriptionCycle } from '../services/cron.service.js'
 import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
@@ -1129,6 +1129,9 @@ export async function sendMessageToMerchant(req: Request, res: Response, next: N
 
     const sanitizedLabels = Array.isArray(labels) && labels.length > 0 ? labels : ['Underwriting']
 
+    const sentNow = new Date()
+    const isMerchantOnline = isRoomConnected(`merchant:${String(merchant._id)}`)
+
     const notification = await Notification.create({
       merchantId: merchant._id,
       senderRole: 'admin',
@@ -1142,8 +1145,9 @@ export async function sendMessageToMerchant(req: Request, res: Response, next: N
       labels: sanitizedLabels,
       replyTo: replyTo || null,
       isRead: false,
+      deliveredAt: isMerchantOnline ? sentNow : null,
       adminRead: true, // Created by admin
-      adminReadAt: new Date(),
+      adminReadAt: sentNow,
     })
 
     const unreadCount = await Notification.countDocuments({
@@ -1194,11 +1198,27 @@ export async function getMerchantMessages(req: Request, res: Response, next: Nex
       }
     }
 
-    // Mark unread merchant messages as read by admin upon opening the desk thread
-    await Notification.updateMany(
-      { merchantId: id, senderRole: 'merchant', adminRead: { $ne: true } },
-      { $set: { adminRead: true, adminReadAt: new Date() } }
-    )
+    // Mark unread/undelivered merchant messages as delivered & read by admin upon opening the desk thread
+    const seenNow = new Date()
+    const [seenRes] = await Promise.all([
+      Notification.updateMany(
+        { merchantId: id, senderRole: 'merchant', adminRead: { $ne: true } },
+        { $set: { adminRead: true, adminReadAt: seenNow } }
+      ),
+      Notification.updateMany(
+        { merchantId: id, senderRole: 'merchant', deliveredAt: null },
+        { $set: { deliveredAt: seenNow } }
+      ),
+    ])
+
+    if ((seenRes.modifiedCount ?? 0) > 0) {
+      emitToMerchant(String(id), WS_EVENTS.MESSAGE_READ, {
+        merchantId: String(id),
+        merchantMessagesRead: true,
+        adminReadAt: seenNow.toISOString(),
+        deliveredAt: seenNow.toISOString(),
+      })
+    }
 
     const messages = await Notification.find({ merchantId: id }).sort({ createdAt: -1 })
 

@@ -1,13 +1,26 @@
 import { Response, NextFunction } from 'express'
 import { Notification } from '../models/Notification.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
-import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.service.js'
+import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 
 // Get all notifications/messages for the logged in merchant with search and label filters
 export async function getMessages(req: AuthRequest, res: Response, next: NextFunction) {
   try {
     const merchantId = req.user!._id
     const { search, label, type, unreadOnly } = req.query
+
+    // Mark any undelivered admin/system messages as delivered upon inbox fetch
+    const deliveryTime = new Date()
+    const delivRes = await Notification.updateMany(
+      { merchantId, senderRole: { $ne: 'merchant' }, deliveredAt: null },
+      { $set: { deliveredAt: deliveryTime } }
+    )
+    if ((delivRes.modifiedCount ?? 0) > 0) {
+      emitToAdmins(WS_EVENTS.MESSAGE_DELIVERED, {
+        merchantId: String(merchantId),
+        deliveredAt: deliveryTime.toISOString(),
+      })
+    }
 
     const filter: Record<string, unknown> = { merchantId }
 
@@ -77,6 +90,9 @@ export async function sendMessage(req: AuthRequest, res: Response, next: NextFun
       ? labels.filter((l: string) => typeof l === 'string' && l.trim().length > 0)
       : ['Inquiry']
 
+    const sentNow = new Date()
+    const isAdminOnline = isRoomConnected('admin:desk')
+
     const message = await Notification.create({
       merchantId: merchant._id,
       senderRole: 'merchant',
@@ -89,7 +105,8 @@ export async function sendMessage(req: AuthRequest, res: Response, next: NextFun
       labels: sanitizedLabels,
       priority: ['low', 'normal', 'high', 'urgent'].includes(priority) ? priority : 'normal',
       isRead: true, // Merchant already read what they wrote
-      readAt: new Date(),
+      deliveredAt: isAdminOnline ? sentNow : null,
+      readAt: sentNow,
       adminRead: false, // Admin has not read this yet - will trigger blinking badge on admin desk
       adminReadAt: null,
       replyTo: replyTo || null,
@@ -139,9 +156,18 @@ export async function markAsRead(req: AuthRequest, res: Response, next: NextFunc
     const { id } = req.params
     const merchantId = req.user!._id
 
+    const now = new Date()
     const notification = await Notification.findOneAndUpdate(
       { _id: id, merchantId },
-      { isRead: true, readAt: new Date() },
+      [
+        {
+          $set: {
+            isRead: true,
+            readAt: { $ifNull: ['$readAt', now] },
+            deliveredAt: { $ifNull: ['$deliveredAt', now] },
+          },
+        },
+      ],
       { new: true }
     )
 
@@ -154,13 +180,17 @@ export async function markAsRead(req: AuthRequest, res: Response, next: NextFunc
 
     const unreadCount = await Notification.countDocuments({ merchantId, isRead: false })
 
-    // Real-time WebSocket emission for read sync across tabs/devices
-    emitToMerchant(String(merchantId), WS_EVENTS.MESSAGE_READ, {
+    // Real-time WebSocket emission for read sync across merchant & admin desks
+    const readPayload = {
       id: notification._id,
+      merchantId: String(merchantId),
       isRead: true,
+      deliveredAt: notification.deliveredAt,
       readAt: notification.readAt,
       unreadCount,
-    })
+    }
+    emitToMerchant(String(merchantId), WS_EVENTS.MESSAGE_READ, readPayload)
+    emitToAdmins(WS_EVENTS.MESSAGE_READ, readPayload)
 
     res.status(200).json({
       success: true,
@@ -176,17 +206,27 @@ export async function markAsRead(req: AuthRequest, res: Response, next: NextFunc
 export async function markAllAsRead(req: AuthRequest, res: Response, next: NextFunction) {
   try {
     const merchantId = req.user!._id
+    const now = new Date()
 
     await Notification.updateMany(
       { merchantId, isRead: false },
-      { isRead: true, readAt: new Date() }
+      { $set: { isRead: true, readAt: now } }
+    )
+    await Notification.updateMany(
+      { merchantId, deliveredAt: null },
+      { $set: { deliveredAt: now } }
     )
 
     // Real-time WebSocket emission
-    emitToMerchant(String(merchantId), WS_EVENTS.MESSAGE_READ, {
+    const readAllPayload = {
       all: true,
+      merchantId: String(merchantId),
+      readAt: now.toISOString(),
+      deliveredAt: now.toISOString(),
       unreadCount: 0,
-    })
+    }
+    emitToMerchant(String(merchantId), WS_EVENTS.MESSAGE_READ, readAllPayload)
+    emitToAdmins(WS_EVENTS.MESSAGE_READ, readAllPayload)
 
     res.status(200).json({
       success: true,

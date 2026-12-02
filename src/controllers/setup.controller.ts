@@ -8,7 +8,7 @@ import { Notification } from '../models/Notification.js'
 import { Transaction } from '../models/Transaction.js'
 import { createStripeCheckoutSession, getStripeClient, getOrCreateStripeCustomer } from '../services/stripe.service.js'
 import { parseMonthlyFee } from '../services/subscription.service.js'
-import { emitToAdmins, emitToMerchant, WS_EVENTS } from '../services/socket.service.js'
+import { emitToAdmins, emitToMerchant, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 import {
   WALLET_BRIDGE_PROVIDERS,
   fetchWalletBridgeUpstreamProviders,
@@ -912,6 +912,22 @@ export async function getSetupMessages(req: Request, res: Response, next: NextFu
       return res.status(400).json({ success: false, message: 'merchantId is required' })
     }
 
+    const viewer = String(req.query.viewer || '').trim().toLowerCase()
+    if (viewer === 'merchant' || viewer === 'super_admin') {
+      const targetSenderRole = viewer === 'merchant' ? 'super_admin' : 'merchant'
+      const now = new Date()
+      await Promise.all([
+        SetupMessage.updateMany(
+          { merchantId, senderRole: targetSenderRole, deliveredAt: null },
+          { $set: { deliveredAt: now } }
+        ),
+        SetupMessage.updateMany(
+          { merchantId, senderRole: targetSenderRole, read: { $ne: true } },
+          { $set: { read: true, readAt: now } }
+        ),
+      ])
+    }
+
     const messages = await SetupMessage.find({ merchantId }).sort({ createdAt: 1 }).lean()
 
     return res.status(200).json({
@@ -934,6 +950,11 @@ export async function sendSetupMessage(req: Request, res: Response, next: NextFu
 
     const cleanSenderRole = senderRole === 'super_admin' ? 'super_admin' : 'merchant'
     const cleanSenderName = senderName?.trim() || (cleanSenderRole === 'super_admin' ? 'Super Admin Support' : 'Merchant')
+    const now = new Date()
+    const isRecipientOnline =
+      cleanSenderRole === 'super_admin'
+        ? isRoomConnected(`merchant:${merchantId}`)
+        : isRoomConnected('admin:desk')
 
     const newMsg = await SetupMessage.create({
       merchantId,
@@ -941,6 +962,8 @@ export async function sendSetupMessage(req: Request, res: Response, next: NextFu
       senderName: cleanSenderName,
       message: message.trim(),
       read: false,
+      deliveredAt: isRecipientOnline ? now : null,
+      readAt: null,
     })
 
     // If super admin sent message, notify merchant

@@ -6,6 +6,8 @@ export interface ISetupMessage extends Document {
   senderName: string
   message: string
   read: boolean
+  deliveredAt?: Date | null
+  readAt?: Date | null
   createdAt: Date
   updatedAt: Date
 }
@@ -36,6 +38,14 @@ const SetupMessageSchema = new Schema<ISetupMessage>(
     read: {
       type: Boolean,
       default: false,
+    },
+    deliveredAt: {
+      type: Date,
+      default: null,
+    },
+    readAt: {
+      type: Date,
+      default: null,
     },
   },
   {
