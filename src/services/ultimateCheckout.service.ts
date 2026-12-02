@@ -167,6 +167,13 @@ async function resolveEligibleUltimatePaygateRails(ultimateCfg: IUltimateGateway
     if (status !== 'active' && status !== 'documented') return false
 
     const id = item.id.toLowerCase()
+    if (
+      paygateCfg.routingMode === 'selected' &&
+      paygateCfg.allowedProviders.length > 0 &&
+      !paygateCfg.allowedProviders.includes(id)
+    ) {
+      return false
+    }
     if (ultimateCfg.dedupeWithOnePay && GATEWAY3_PREFERRED_RAIL_IDS.has(id)) {
       return false
     }

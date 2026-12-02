@@ -14,13 +14,19 @@ export interface WalletBridgeProviderMeta {
   defaultWebhookBaseUrl: string
 }
 
+export const PAYGATE_API_MIRRORS = [
+  'https://api.paygate.sbs',
+  'https://api.withoutkyc.to',
+  'https://api.paygate.to',
+] as const
+
 export const WALLET_BRIDGE_PROVIDERS: Record<WalletBridgeProviderId, WalletBridgeProviderMeta> = {
   paygate: {
     id: 'paygate',
     displayName: 'WithoutKYC / PayGate.to',
-    defaultApiBaseUrl: 'https://api.withoutkyc.to',
+    defaultApiBaseUrl: 'https://api.paygate.sbs',
     defaultCheckoutBaseUrl: 'https://checkout.withoutkyc.to',
-    defaultStatusBaseUrl: 'https://api.withoutkyc.to',
+    defaultStatusBaseUrl: 'https://api.paygate.sbs',
     defaultWebhookBaseUrl: 'https://api.pgxgateway.com/api/v1/webhooks/wallet-bridge',
   },
   card2crypto: {
@@ -31,6 +37,48 @@ export const WALLET_BRIDGE_PROVIDERS: Record<WalletBridgeProviderId, WalletBridg
     defaultStatusBaseUrl: 'https://api.card2crypto.org',
     defaultWebhookBaseUrl: 'https://api.pgxgateway.com/api/v1/webhooks/wallet-bridge',
   },
+}
+
+function getApiBaseCandidates(provider: WalletBridgeProviderId, configuredBase: string): string[] {
+  const normalized = configuredBase.trim().replace(/\/+$/, '')
+  if (provider === 'card2crypto') {
+    return [normalized || WALLET_BRIDGE_PROVIDERS.card2crypto.defaultApiBaseUrl]
+  }
+  return Array.from(new Set([normalized, ...PAYGATE_API_MIRRORS].filter(Boolean)))
+}
+
+async function fetchJsonAcrossMirrors<T>(
+  bases: string[],
+  buildUrl: (base: string) => string,
+  timeoutMs = 10000
+): Promise<{ ok: true; endpoint: string; data: T } | { ok: false; lastStatus?: number; lastError?: string }> {
+  let lastStatus: number | undefined
+  let lastError: string | undefined
+
+  for (const base of bases) {
+    const endpoint = buildUrl(base)
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!resp.ok) {
+        lastStatus = resp.status
+        lastError = await resp.text().catch(() => resp.statusText)
+        continue
+      }
+      const data = (await resp.json().catch(() => null)) as T | null
+      if (data !== null) {
+        return { ok: true, endpoint, data }
+      }
+      lastStatus = resp.status
+      lastError = 'Invalid JSON response'
+    } catch (err: any) {
+      lastError = err?.message || 'Network request failed'
+    }
+  }
+
+  return { ok: false, lastStatus, lastError }
 }
 
 export interface UpstreamCardProviderItem {
@@ -138,9 +186,51 @@ export async function getWalletBridgeDbConfig(provider: WalletBridgeProviderId):
   return { meta, config, frontendBaseUrl }
 }
 
+interface CachedProvidersEntry {
+  expiresAt: number
+  endpointTried: string
+  providers: UpstreamCardProviderItem[]
+}
+
+const upstreamProvidersCache = new Map<WalletBridgeProviderId, CachedProvidersEntry>()
+const fxRatesCache: { expiresAt: number; rates: Record<string, number> } = {
+  expiresAt: 0,
+  rates: {},
+}
+
+async function getUsdFxRates(apiCandidates: string[]): Promise<Record<string, number> | null> {
+  if (Date.now() < fxRatesCache.expiresAt && Object.keys(fxRatesCache.rates).length > 0) {
+    return fxRatesCache.rates
+  }
+  const erRes = await fetchJsonAcrossMirrors<{ result?: string; rates?: Record<string, number> }>(
+    ['https://open.er-api.com'],
+    (base) => `${base}/v6/latest/USD`,
+    6000
+  )
+  if (erRes.ok && erRes.data?.rates && typeof erRes.data.rates.CAD === 'number') {
+    fxRatesCache.rates = erRes.data.rates
+    fxRatesCache.expiresAt = Date.now() + 15 * 60 * 1000
+    return fxRatesCache.rates
+  }
+  const c2cRes = await fetchJsonAcrossMirrors<{ exchange_rate?: number | string; value_coin?: number | string }>(
+    [...apiCandidates, 'https://api.card2crypto.org'],
+    (base) => `${base}/control/convert.php?from=CAD&value=1000`,
+    5000
+  )
+  if (c2cRes.ok) {
+    const cadToUsd = Number(c2cRes.data?.exchange_rate) || Number(c2cRes.data?.value_coin) / 1000
+    if (cadToUsd > 0) {
+      fxRatesCache.rates = { USD: 1, CAD: 1 / cadToUsd }
+      fxRatesCache.expiresAt = Date.now() + 5 * 60 * 1000
+      return fxRatesCache.rates
+    }
+  }
+  return Object.keys(fxRatesCache.rates).length > 0 ? fxRatesCache.rates : null
+}
+
 /**
  * Builds the final redirect URL on process-payment.php or pay.php for a stored encrypted address_in.
- * Automatically converts currency via /control/convert.php when a USD-only provider is selected on non-USD orders.
+ * Automatically converts currency via /control/convert.php or FX fallback when USD/CAD rails require it.
  */
 export async function buildWalletBridgeRedirectUrl(params: {
   provider: WalletBridgeProviderId
@@ -176,26 +266,65 @@ export async function buildWalletBridgeRedirectUrl(params: {
     return { url: payUrl, providerUsed: 'multi', routingMode: 'multi' }
   }
 
-  // Handle currency limits documented for stripe (USD/EUR) & USD-only rails (transfi, robinhood, bitnovo)
+  // Handle currency limits documented for stripe (USD/EUR), USD-only rails, & CAD-only rails (interac)
   const usdOnlyProviders = new Set(['transfi', 'robinhood', 'bitnovo'])
-  const needsUsdConversion =
+  const cadOnlyProviders = new Set(['interac'])
+  const apiCandidates = getApiBaseCandidates(params.provider, params.config.apiBaseUrl)
+  const needsUsdFirst =
     (usdOnlyProviders.has(selectedProviderId) && finalCurrency !== 'USD') ||
-    (selectedProviderId === 'stripe' && finalCurrency !== 'USD' && finalCurrency !== 'EUR')
+    (selectedProviderId === 'stripe' && finalCurrency !== 'USD' && finalCurrency !== 'EUR') ||
+    (cadOnlyProviders.has(selectedProviderId) && finalCurrency !== 'USD' && finalCurrency !== 'CAD')
 
-  if (needsUsdConversion) {
-    try {
-      const convResp = await fetch(
-        `${params.config.apiBaseUrl}/control/convert.php?from=${encodeURIComponent(finalCurrency)}&value=${encodeURIComponent(checkoutAmount.toFixed(2))}`,
-        { method: 'GET', signal: AbortSignal.timeout(6000) }
-      )
-      const convJson = (await convResp.json().catch(() => null)) as { value_coin?: number | string } | null
-      const converted = Number(convJson?.value_coin)
-      if (!isNaN(converted) && converted > 0) {
-        checkoutAmount = Math.round(converted * 100) / 100
-        finalCurrency = 'USD'
+  if (needsUsdFirst) {
+    const convResult = await fetchJsonAcrossMirrors<{ value_coin?: number | string }>(
+      apiCandidates,
+      (base) =>
+        `${base}/control/convert.php?from=${encodeURIComponent(finalCurrency)}&value=${encodeURIComponent(checkoutAmount.toFixed(2))}`,
+      6000
+    )
+    let converted = convResult.ok ? Number(convResult.data?.value_coin) : NaN
+    if (isNaN(converted) || converted <= 0) {
+      const fxRates = await getUsdFxRates(apiCandidates)
+      const rateFromUsd = fxRates?.[finalCurrency]
+      if (rateFromUsd && rateFromUsd > 0) {
+        converted = checkoutAmount / rateFromUsd
       }
-    } catch {
-      // Keep original amount/currency fallback below
+    }
+    if (!isNaN(converted) && converted > 0) {
+      checkoutAmount = Math.round(converted * 100) / 100
+      finalCurrency = 'USD'
+    }
+  }
+
+  if (cadOnlyProviders.has(selectedProviderId) && finalCurrency !== 'CAD') {
+    const cadResult = await fetchJsonAcrossMirrors<{
+      value_coin?: number | string
+      exchange_rate?: number | string
+    }>(apiCandidates, (base) => `${base}/control/convert.php?from=CAD&value=1000`, 5000)
+
+    let usdToCadFactor = 0
+    if (cadResult.ok) {
+      const rateFromEndpoint = Number(cadResult.data?.exchange_rate)
+      const usdPer1000Cad = Number(cadResult.data?.value_coin)
+      const cadToUsdRate =
+        !isNaN(rateFromEndpoint) && rateFromEndpoint > 0
+          ? rateFromEndpoint
+          : !isNaN(usdPer1000Cad) && usdPer1000Cad > 0
+            ? usdPer1000Cad / 1000
+            : 0
+      if (cadToUsdRate > 0) usdToCadFactor = 1 / cadToUsdRate
+    }
+
+    if (usdToCadFactor <= 0) {
+      const fxRates = await getUsdFxRates(apiCandidates)
+      if (fxRates?.CAD && fxRates.CAD > 0) {
+        usdToCadFactor = fxRates.CAD
+      }
+    }
+
+    if (usdToCadFactor > 0) {
+      checkoutAmount = Math.round(checkoutAmount * usdToCadFactor * 100) / 100
+      finalCurrency = 'CAD'
     }
   }
 
@@ -249,25 +378,25 @@ export async function allocateWalletBridgeAddress(params: {
   }
 
   const callbackUrl = `${config.webhookBaseUrl}/${params.provider}?${callbackParams.toString()}`
-  const walletEndpoint = `${config.apiBaseUrl}/control/wallet.php?address=${encodeURIComponent(config.payoutWallet)}&callback=${encodeURIComponent(callbackUrl)}`
-
-  const walletResp = await fetch(walletEndpoint, {
-    method: 'GET',
-    signal: AbortSignal.timeout(15000),
-  })
-
-  if (!walletResp.ok) {
-    const errText = await walletResp.text().catch(() => '')
-    throw new Error(
-      `${meta.displayName} wallet allocation failed (${walletResp.status}): ${errText || walletResp.statusText}`
-    )
-  }
-
-  const walletData = (await walletResp.json().catch(() => null)) as {
+  const apiCandidates = getApiBaseCandidates(params.provider, config.apiBaseUrl)
+  const walletResult = await fetchJsonAcrossMirrors<{
     address_in?: string
     polygon_address_in?: string
     ipn_token?: string
-  } | null
+  }>(
+    apiCandidates,
+    (base) =>
+      `${base}/control/wallet.php?address=${encodeURIComponent(config.payoutWallet)}&callback=${encodeURIComponent(callbackUrl)}`,
+    12000
+  )
+
+  if (!walletResult.ok) {
+    throw new Error(
+      `${meta.displayName} wallet allocation failed (${walletResult.lastStatus || 'network'}): ${walletResult.lastError || 'Upstream unavailable'}`
+    )
+  }
+
+  const walletData = walletResult.data
 
   if (!walletData?.address_in) {
     throw new Error(`${meta.displayName} returned an invalid response without address_in.`)
@@ -404,40 +533,35 @@ export async function verifyWalletBridgePaymentStatus(
   }
 
   const { config } = await getWalletBridgeDbConfig(provider)
-  const url = `${config.statusBaseUrl}/control/payment-status.php?ipn_token=${preserveOrEncodeParam(cleanToken)}`
+  const statusCandidates = getApiBaseCandidates(provider, config.statusBaseUrl)
+  const statusRes = await fetchJsonAcrossMirrors<{
+    status?: string
+    value_coin?: number | string
+    txid_out?: string
+    coin?: string
+  }>(
+    statusCandidates,
+    (base) => `${base}/control/payment-status.php?ipn_token=${preserveOrEncodeParam(cleanToken)}`,
+    10000
+  )
 
-  try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      signal: AbortSignal.timeout(10000),
-    })
+  if (!statusRes.ok) {
+    return { reachable: false, statusCode: statusRes.lastStatus }
+  }
 
-    if (!resp.ok) {
-      return { reachable: false, statusCode: resp.status }
-    }
-
-    const data = (await resp.json().catch(() => null)) as {
-      status?: string
-      value_coin?: number | string
-      txid_out?: string
-      coin?: string
-    } | null
-
-    if (!data || !data.status) {
-      return { reachable: false, statusCode: resp.status }
-    }
-
-    const parsedCoin = Number(data.value_coin)
-    return {
-      reachable: true,
-      statusCode: resp.status,
-      status: String(data.status).toLowerCase(),
-      valueCoin: !isNaN(parsedCoin) ? parsedCoin : undefined,
-      txidOut: data.txid_out ? String(data.txid_out).trim() : undefined,
-      coin: data.coin ? String(data.coin).trim() : undefined,
-    }
-  } catch {
+  const data = statusRes.data
+  if (!data || !data.status) {
     return { reachable: false }
+  }
+
+  const parsedCoin = Number(data.value_coin)
+  return {
+    reachable: true,
+    statusCode: 200,
+    status: String(data.status).toLowerCase(),
+    valueCoin: !isNaN(parsedCoin) ? parsedCoin : undefined,
+    txidOut: data.txid_out ? String(data.txid_out).trim() : undefined,
+    coin: data.coin ? String(data.coin).trim() : undefined,
   }
 }
 
@@ -450,11 +574,21 @@ export async function fetchWalletBridgeUpstreamProviders(provider: WalletBridgeP
   endpointTried: string
   providers: UpstreamCardProviderItem[]
 }> {
+  const cached = upstreamProvidersCache.get(provider)
+  if (cached && Date.now() < cached.expiresAt && cached.providers.length > 0) {
+    return {
+      source: 'live',
+      endpointTried: cached.endpointTried,
+      providers: cached.providers,
+    }
+  }
+
   const { config } = await getWalletBridgeDbConfig(provider)
-  const candidates = [
-    `${config.apiBaseUrl}/control/provider-status`,
-    `${config.apiBaseUrl}/control/provider-status/`,
-  ]
+  const apiBases = getApiBaseCandidates(provider, config.apiBaseUrl)
+  const candidates = apiBases.flatMap((base) => [
+    `${base}/control/provider-status`,
+    `${base}/control/provider-status/`,
+  ])
 
   for (const endpoint of candidates) {
     try {
@@ -464,7 +598,12 @@ export async function fetchWalletBridgeUpstreamProviders(provider: WalletBridgeP
       })
       if (!resp.ok) continue
       const json = (await resp.json().catch(() => null)) as { providers?: UpstreamCardProviderItem[] } | null
-      if (json && Array.isArray(json.providers)) {
+      if (json && Array.isArray(json.providers) && json.providers.length > 0) {
+        upstreamProvidersCache.set(provider, {
+          expiresAt: Date.now() + 10 * 60 * 1000,
+          endpointTried: endpoint,
+          providers: json.providers,
+        })
         return {
           source: 'live',
           endpointTried: endpoint,
@@ -476,16 +615,31 @@ export async function fetchWalletBridgeUpstreamProviders(provider: WalletBridgeP
     }
   }
 
+  if (cached && cached.providers.length > 0) {
+    return {
+      source: 'fallback',
+      endpointTried: cached.endpointTried,
+      providers: cached.providers,
+    }
+  }
+
   return {
     source: 'fallback',
     endpointTried: candidates[0],
     providers: [
-      { id: 'stripe', provider_name: 'Stripe (US/EU)', status: 'documented', minimum_currency: 'USD', minimum_amount: 2 },
-      { id: 'creditcard', provider_name: 'Stix', status: 'documented', minimum_currency: 'USD', minimum_amount: 6 },
-      { id: 'applepay', provider_name: 'Apple Pay', status: 'documented', minimum_currency: 'USD', minimum_amount: 10 },
-      { id: 'googlepay', provider_name: 'Google Pay', status: 'documented', minimum_currency: 'USD', minimum_amount: 10 },
-      { id: 'banxa', provider_name: 'Banxa', status: 'documented', minimum_currency: 'USD', minimum_amount: 20 },
-      { id: 'meld', provider_name: 'Meld (Multi)', status: 'documented', minimum_currency: 'USD', minimum_amount: 30 },
+      { id: 'stripe', provider_name: 'Stripe (US/EU)', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 2 },
+      { id: 'paypal', provider_name: 'PayPal', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 2 },
+      { id: 'revolut', provider_name: 'Revolut', status: 'documented', fees: '2%', minimum_currency: 'EUR', minimum_amount: 10 },
+      { id: 'venmo', provider_name: 'Venmo', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 2 },
+      { id: 'coinbase', provider_name: 'Coinbase Pay', status: 'documented', fees: '3%', minimum_currency: 'USD', minimum_amount: 2 },
+      { id: 'alchemypay', provider_name: 'Alchemy Pay', status: 'documented', fees: '3%', minimum_currency: 'USD', minimum_amount: 15 },
+      { id: 'sardine', provider_name: 'Sardine', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 30 },
+      { id: 'interac', provider_name: 'Interac (CAD)', status: 'documented', fees: '2%', minimum_currency: 'CAD', minimum_amount: 20 },
+      { id: 'binance', provider_name: 'Binance Connect', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 10 },
+      { id: 'particle', provider_name: 'Particle', status: 'documented', fees: '2%', minimum_currency: 'USD', minimum_amount: 30 },
+      { id: 'creditcard', provider_name: 'Stix', status: 'documented', fees: '5%', minimum_currency: 'USD', minimum_amount: 6 },
+      { id: 'applepay', provider_name: 'Apple Pay', status: 'documented', fees: '5%', minimum_currency: 'USD', minimum_amount: 10 },
+      { id: 'googlepay', provider_name: 'Google Pay', status: 'documented', fees: '5%', minimum_currency: 'USD', minimum_amount: 10 },
     ],
   }
 }
