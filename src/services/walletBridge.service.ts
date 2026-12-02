@@ -42,6 +42,14 @@ export interface UpstreamCardProviderItem {
   minimum_amount?: number
 }
 
+export function sanitizeProviderIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const cleaned = raw
+    .map((item) => String(item || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, ''))
+    .filter(Boolean)
+  return Array.from(new Set(cleaned)).slice(0, 25)
+}
+
 export function isWalletBridgeProviderId(value: string): value is WalletBridgeProviderId {
   return value === 'paygate' || value === 'card2crypto'
 }
@@ -92,12 +100,22 @@ export function verifyTimingSafeSecret(expected: string, candidate: string): boo
 export async function getWalletBridgeDbConfig(provider: WalletBridgeProviderId): Promise<{
   meta: WalletBridgeProviderMeta
   config: IWalletBridgeConfig
+  frontendBaseUrl: string
 }> {
   const meta = WALLET_BRIDGE_PROVIDERS[provider]
   const sysConfig = await SystemConfig.findOne()
   const saved = sysConfig?.[provider]
 
   const payoutWallet = (saved?.payoutWallet || '').trim()
+  const allowedProviders = sanitizeProviderIds(saved?.allowedProviders)
+  const rawMode = saved?.routingMode
+  const routingMode: 'multi' | 'provider' | 'selected' =
+    provider === 'paygate' && rawMode === 'selected'
+      ? 'selected'
+      : rawMode === 'provider'
+        ? 'provider'
+        : 'multi'
+
   const config: IWalletBridgeConfig = {
     enabled: Boolean(saved?.enabled),
     isConfigured: isValidEvmAddress(payoutWallet),
@@ -106,12 +124,90 @@ export async function getWalletBridgeDbConfig(provider: WalletBridgeProviderId):
     checkoutBaseUrl: normalizeBaseUrl(saved?.checkoutBaseUrl, meta.defaultCheckoutBaseUrl),
     statusBaseUrl: normalizeBaseUrl(saved?.statusBaseUrl, meta.defaultStatusBaseUrl),
     whiteLabelDomain: (saved?.whiteLabelDomain || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, ''),
-    routingMode: saved?.routingMode === 'provider' ? 'provider' : 'multi',
+    routingMode,
     defaultProvider: (saved?.defaultProvider || 'stripe').trim().toLowerCase() || 'stripe',
+    allowedProviders,
     webhookBaseUrl: normalizeBaseUrl(saved?.webhookBaseUrl, meta.defaultWebhookBaseUrl),
   }
 
-  return { meta, config }
+  const frontendBaseUrl = normalizeBaseUrl(
+    sysConfig?.onePay?.customCheckoutFrontendBase,
+    'https://pgxgateway.com'
+  )
+
+  return { meta, config, frontendBaseUrl }
+}
+
+/**
+ * Builds the final redirect URL on process-payment.php or pay.php for a stored encrypted address_in.
+ * Automatically converts currency via /control/convert.php when a USD-only provider is selected on non-USD orders.
+ */
+export async function buildWalletBridgeRedirectUrl(params: {
+  provider: WalletBridgeProviderId
+  config: IWalletBridgeConfig
+  addressInEnc: string
+  amount: number
+  currency: string
+  customerEmail?: string
+  targetProviderId?: string
+}): Promise<{ url: string; providerUsed: string; routingMode: 'multi' | 'provider' }> {
+  const checkoutCurrency = (params.currency || 'USD').trim().toUpperCase().slice(0, 3) || 'USD'
+  let checkoutAmount = Math.round(params.amount * 100) / 100
+  let finalCurrency = checkoutCurrency
+
+  const selectedProviderId = (params.targetProviderId || params.config.defaultProvider || 'stripe')
+    .trim()
+    .toLowerCase()
+  const encodedAddress = preserveOrEncodeParam(params.addressInEnc)
+  const encodedEmail = encodeURIComponent((params.customerEmail || '').trim() || 'buyer@pgxgateway.com')
+
+  // Card2Crypto requires its internal pay.php signature for process-payment.php providers;
+  // WithoutKYC/PayGate supports direct process-payment.php per individual provider.
+  if (params.provider === 'card2crypto' || !selectedProviderId) {
+    let payUrl =
+      `${params.config.checkoutBaseUrl}/pay.php` +
+      `?address=${encodedAddress}` +
+      `&amount=${encodeURIComponent(checkoutAmount.toFixed(2))}` +
+      `&email=${encodedEmail}` +
+      `&currency=${encodeURIComponent(finalCurrency)}`
+    if (params.config.whiteLabelDomain) {
+      payUrl += `&domain=${encodeURIComponent(params.config.whiteLabelDomain)}`
+    }
+    return { url: payUrl, providerUsed: 'multi', routingMode: 'multi' }
+  }
+
+  // Handle currency limits documented for stripe (USD/EUR) & USD-only rails (transfi, robinhood, bitnovo)
+  const usdOnlyProviders = new Set(['transfi', 'robinhood', 'bitnovo'])
+  const needsUsdConversion =
+    (usdOnlyProviders.has(selectedProviderId) && finalCurrency !== 'USD') ||
+    (selectedProviderId === 'stripe' && finalCurrency !== 'USD' && finalCurrency !== 'EUR')
+
+  if (needsUsdConversion) {
+    try {
+      const convResp = await fetch(
+        `${params.config.apiBaseUrl}/control/convert.php?from=${encodeURIComponent(finalCurrency)}&value=${encodeURIComponent(checkoutAmount.toFixed(2))}`,
+        { method: 'GET', signal: AbortSignal.timeout(6000) }
+      )
+      const convJson = (await convResp.json().catch(() => null)) as { value_coin?: number | string } | null
+      const converted = Number(convJson?.value_coin)
+      if (!isNaN(converted) && converted > 0) {
+        checkoutAmount = Math.round(converted * 100) / 100
+        finalCurrency = 'USD'
+      }
+    } catch {
+      // Keep original amount/currency fallback below
+    }
+  }
+
+  const directUrl =
+    `${params.config.checkoutBaseUrl}/process-payment.php` +
+    `?address=${encodedAddress}` +
+    `&amount=${encodeURIComponent(checkoutAmount.toFixed(2))}` +
+    `&provider=${encodeURIComponent(selectedProviderId)}` +
+    `&email=${encodedEmail}` +
+    `&currency=${encodeURIComponent(finalCurrency)}`
+
+  return { url: directUrl, providerUsed: selectedProviderId, routingMode: 'provider' }
 }
 
 /**
@@ -126,6 +222,7 @@ export async function createWalletBridgePayment(params: {
   orderId?: string
   customerEmail?: string
   preferredProvider?: string
+  frontendOrigin?: string
 }): Promise<{
   sessionId: string
   checkoutUrl: string
@@ -133,10 +230,10 @@ export async function createWalletBridgePayment(params: {
   polygonAddressIn: string
   ipnToken: string
   callbackSecret: string
-  routingMode: 'multi' | 'provider'
+  routingMode: 'multi' | 'provider' | 'selected'
   providerUsed: string
 }> {
-  const { meta, config } = await getWalletBridgeDbConfig(params.provider)
+  const { meta, config, frontendBaseUrl } = await getWalletBridgeDbConfig(params.provider)
 
   if (!config.enabled) {
     throw new Error(`${meta.displayName} gateway is disabled in Platform Settings.`)
@@ -187,59 +284,68 @@ export async function createWalletBridgePayment(params: {
 
   const rawCurrency = (params.currency || 'USD').trim().toUpperCase().slice(0, 3) || 'USD'
   const checkoutAmount = Math.round(params.amount * 100) / 100
-  const checkoutCurrency = rawCurrency
 
-  const requestedProvider = (params.preferredProvider || '').trim().toLowerCase()
-  const activeRoutingMode: 'multi' | 'provider' = requestedProvider ? 'provider' : config.routingMode
-  const selectedProviderId = requestedProvider || config.defaultProvider || 'stripe'
-
-  // Card2Crypto requires its internal pay.php signature for process-payment.php providers (like stripe/creditcard);
-  // pay.php automatically serves Stripe (US buyers) + all geo-matched card rails with valid signatures.
-  // WithoutKYC/PayGate supports both direct process-payment.php (provider=stripe for USD/EUR) and pay.php.
-  let useMultiHosted =
-    params.provider === 'card2crypto' || activeRoutingMode !== 'provider' || !selectedProviderId
-  if (!useMultiHosted && selectedProviderId === 'stripe' && checkoutCurrency !== 'USD' && checkoutCurrency !== 'EUR') {
-    useMultiHosted = true
+  // Gate 4 'selected' mode renders PGX's own branded rail-picker page showing ONLY Admin-chosen rails
+  if (params.provider === 'paygate' && config.routingMode === 'selected' && config.allowedProviders.length > 0 && !params.preferredProvider) {
+    const baseOrigin = normalizeBaseUrl(params.frontendOrigin, frontendBaseUrl)
+    return {
+      sessionId: nonce,
+      checkoutUrl: `${baseOrigin}/checkout/wallet/${encodeURIComponent(nonce)}`,
+      addressInEnc: walletData.address_in,
+      polygonAddressIn: (walletData.polygon_address_in || '').trim(),
+      ipnToken: (walletData.ipn_token || '').trim(),
+      callbackSecret,
+      routingMode: 'selected',
+      providerUsed: 'selected',
+    }
   }
 
-  // Convert fiat if provider strictly expects USD/EUR or normalize amount string
-  const formattedAmount = checkoutAmount.toFixed(2)
-  const encodedEmail = encodeURIComponent((params.customerEmail || '').trim() || 'buyer@pgxgateway.com')
-  const encodedAddress = preserveOrEncodeParam(walletData.address_in)
+  const useDirect =
+    params.provider === 'paygate' && (Boolean(params.preferredProvider?.trim()) || config.routingMode === 'provider')
 
-  let checkoutUrl = ''
-  let providerUsed = 'multi'
-
-  if (useMultiHosted) {
-    checkoutUrl =
+  if (!useDirect) {
+    const encodedAddress = preserveOrEncodeParam(walletData.address_in)
+    const encodedEmail = encodeURIComponent((params.customerEmail || '').trim() || 'buyer@pgxgateway.com')
+    let payUrl =
       `${config.checkoutBaseUrl}/pay.php` +
       `?address=${encodedAddress}` +
-      `&amount=${encodeURIComponent(formattedAmount)}` +
+      `&amount=${encodeURIComponent(checkoutAmount.toFixed(2))}` +
       `&email=${encodedEmail}` +
-      `&currency=${encodeURIComponent(checkoutCurrency)}`
+      `&currency=${encodeURIComponent(rawCurrency)}`
     if (config.whiteLabelDomain) {
-      checkoutUrl += `&domain=${encodeURIComponent(config.whiteLabelDomain)}`
+      payUrl += `&domain=${encodeURIComponent(config.whiteLabelDomain)}`
     }
-  } else {
-    providerUsed = selectedProviderId
-    checkoutUrl =
-      `${config.checkoutBaseUrl}/process-payment.php` +
-      `?address=${encodedAddress}` +
-      `&amount=${encodeURIComponent(formattedAmount)}` +
-      `&provider=${encodeURIComponent(selectedProviderId)}` +
-      `&email=${encodedEmail}` +
-      `&currency=${encodeURIComponent(checkoutCurrency)}`
+    return {
+      sessionId: nonce,
+      checkoutUrl: payUrl,
+      addressInEnc: walletData.address_in,
+      polygonAddressIn: (walletData.polygon_address_in || '').trim(),
+      ipnToken: (walletData.ipn_token || '').trim(),
+      callbackSecret,
+      routingMode: 'multi',
+      providerUsed: 'multi',
+    }
   }
+
+  const direct = await buildWalletBridgeRedirectUrl({
+    provider: params.provider,
+    config,
+    addressInEnc: walletData.address_in,
+    amount: checkoutAmount,
+    currency: rawCurrency,
+    customerEmail: params.customerEmail,
+    targetProviderId: params.preferredProvider || config.defaultProvider,
+  })
 
   return {
     sessionId: nonce,
-    checkoutUrl,
+    checkoutUrl: direct.url,
     addressInEnc: walletData.address_in,
     polygonAddressIn: (walletData.polygon_address_in || '').trim(),
     ipnToken: (walletData.ipn_token || '').trim(),
     callbackSecret,
-    routingMode: useMultiHosted ? 'multi' : 'provider',
-    providerUsed,
+    routingMode: direct.routingMode,
+    providerUsed: direct.providerUsed,
   }
 }
 

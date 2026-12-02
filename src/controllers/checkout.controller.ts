@@ -8,7 +8,10 @@ import { Transaction } from '../models/Transaction.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
+  buildWalletBridgeRedirectUrl,
   createWalletBridgePayment,
+  fetchWalletBridgeUpstreamProviders,
+  getWalletBridgeDbConfig,
   isWalletBridgeProviderId,
   WALLET_BRIDGE_PROVIDERS,
 } from '../services/walletBridge.service.js'
@@ -206,6 +209,12 @@ export async function executeBridgeCheckoutForMerchant(
       console.log(
         `[Checkout] Routing payment through ${providerMeta.displayName} (${assignedBridgeKey}) for merchant ${merchant.refId}`
       )
+      let derivedFrontendOrigin: string | undefined
+      try {
+        derivedFrontendOrigin = new URL(params.successUrl).origin
+      } catch {
+        // Use Platform Settings fallback
+      }
       const wbResult = await createWalletBridgePayment({
         provider: assignedBridgeKey,
         amount: numericAmount,
@@ -213,12 +222,14 @@ export async function executeBridgeCheckoutForMerchant(
         merchantRefId: merchant.refId,
         orderId: `ORD-${cleanOrderNum}`,
         customerEmail: params.customerEmail,
+        frontendOrigin: derivedFrontendOrigin,
       })
       checkoutUrl = wbResult.checkoutUrl
       rawSessionId = wbResult.sessionId
       extraTxnMeta = {
         processor: assignedBridgeKey,
         walletBridgeProvider: assignedBridgeKey,
+        addressInEnc: wbResult.addressInEnc,
         polygonAddressIn: wbResult.polygonAddressIn,
         ipnToken: wbResult.ipnToken,
         callbackSecret: wbResult.callbackSecret,
@@ -598,6 +609,144 @@ export async function getCheckoutSessionStatus(req: Request, res: Response, next
         merchantId: String(txn.merchantId),
         createdAt: txn.createdAt,
       },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+const RAIL_FRIENDLY_LABELS: Record<string, { label: string; subtitle: string }> = {
+  stripe: { label: 'Stripe Card / Link', subtitle: 'Visa, Mastercard & Instant Bank · US & EU' },
+  creditcard: { label: 'Credit / Debit Card', subtitle: 'Visa, Mastercard, Apple Pay & Google Pay' },
+  applepay: { label: 'Apple Pay', subtitle: 'One-tap Express Card Checkout' },
+  googlepay: { label: 'Google Pay', subtitle: 'Instant Google Pay Card Checkout' },
+  paypal: { label: 'PayPal Checkout', subtitle: 'Pay via PayPal Balance or Card (US)' },
+  robinhood: { label: 'Robinhood Connect', subtitle: 'Fast US Card & Account Checkout' },
+  revolut: { label: 'Revolut Pay', subtitle: 'EU / EEA Card & Revolut Account' },
+  banxa: { label: 'Banxa Card Checkout', subtitle: 'Global Visa & Mastercard Rail' },
+  meld: { label: 'Meld Multi-Rail', subtitle: 'Smart Regional Card On-Ramp' },
+  rampnetwork: { label: 'Ramp Network', subtitle: 'Instant Global Card & Bank Rail' },
+  moonpay: { label: 'MoonPay Card', subtitle: 'Visa, Mastercard & Apple Pay' },
+  alchemypay: { label: 'Alchemy Pay', subtitle: 'Visa, Mastercard & Local Rails' },
+  coinbase: { label: 'Coinbase Pay', subtitle: 'US / Global Card & Wallet Rail' },
+  topper: { label: 'Topper Checkout', subtitle: 'Visa, Mastercard & Digital Wallets' },
+  transfi: { label: 'TransFi Checkout', subtitle: 'Global Card & Local Methods' },
+  unlimit: { label: 'Unlimit Card', subtitle: 'Direct Card Checkout' },
+}
+
+export async function getWalletBridgeSession(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    if (!sessionId) {
+      return res.status(400).json({ success: false, message: 'Session ID is required.' })
+    }
+
+    const txn = await Transaction.findOne({
+      stripeSessionId: sessionId,
+      bridgeProfile: { $in: ['paygate', 'card2crypto'] },
+    }).sort({ createdAt: -1 })
+
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Checkout session not found or expired.' })
+    }
+
+    const provider = txn.bridgeProfile as 'paygate' | 'card2crypto'
+    const [{ config }, merchant, upstream] = await Promise.all([
+      getWalletBridgeDbConfig(provider),
+      Merchant.findById(txn.merchantId).select('legalName fullName'),
+      fetchWalletBridgeUpstreamProviders(provider).catch(() => ({
+        source: 'fallback' as const,
+        providers: [],
+      })),
+    ])
+
+    const upstreamMap = new Map(upstream.providers.map((p) => [p.id.toLowerCase(), p]))
+    const configuredIds = config.allowedProviders.length > 0 ? config.allowedProviders : ['stripe']
+
+    const rails = configuredIds.map((id) => {
+      const up = upstreamMap.get(id)
+      const friendly = RAIL_FRIENDLY_LABELS[id]
+      return {
+        id,
+        label: friendly?.label || up?.provider_name || id.toUpperCase(),
+        subtitle: friendly?.subtitle || 'Secure Card & Digital Wallet Processing',
+        minAmount: up?.minimum_amount,
+        minCurrency: up?.minimum_currency,
+      }
+    })
+
+    const isCompleted = txn.status === 'succeeded' || (txn.status as string) === 'completed'
+
+    return res.status(200).json({
+      success: true,
+      session: {
+        sessionId,
+        status: isCompleted ? 'paid' : txn.status,
+        amount: txn.grossAmount,
+        currency: txn.currency || 'USD',
+        productName: txn.productName || 'Digital Order',
+        paymentRef: txn.paymentRef || sessionId,
+        merchantName: merchant?.legalName || merchant?.fullName || 'PGX Merchant',
+        rails,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function resolveWalletBridgeSessionRail(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    const railId = String(req.query.provider || '').trim().toLowerCase()
+    const emailQuery = String(req.query.email || '').trim()
+
+    if (!sessionId || !railId) {
+      return res.status(400).json({ success: false, message: 'Session ID and payment rail are required.' })
+    }
+
+    const txn = await Transaction.findOne({
+      stripeSessionId: sessionId,
+      bridgeProfile: { $in: ['paygate', 'card2crypto'] },
+    }).sort({ createdAt: -1 })
+
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Checkout session not found.' })
+    }
+
+    if (txn.status === 'succeeded' || (txn.status as string) === 'completed') {
+      return res.status(409).json({ success: false, message: 'This payment has already been completed.' })
+    }
+    if (txn.status === 'failed') {
+      return res.status(400).json({ success: false, message: 'This checkout session is no longer active.' })
+    }
+
+    const provider = txn.bridgeProfile as 'paygate' | 'card2crypto'
+    const { config } = await getWalletBridgeDbConfig(provider)
+
+    if (config.allowedProviders.length > 0 && !config.allowedProviders.includes(railId)) {
+      return res.status(400).json({ success: false, message: 'Selected card rail is not enabled for this checkout.' })
+    }
+
+    const addressInEnc = String(txn.metadata?.addressInEnc || '').trim()
+    if (!addressInEnc) {
+      return res.status(400).json({ success: false, message: 'Checkout session is missing wallet routing metadata.' })
+    }
+
+    const resolved = await buildWalletBridgeRedirectUrl({
+      provider,
+      config,
+      addressInEnc,
+      amount: txn.grossAmount,
+      currency: txn.currency || 'USD',
+      customerEmail: emailQuery || txn.customerEmail,
+      targetProviderId: railId,
+    })
+
+    return res.status(200).json({
+      success: true,
+      url: resolved.url,
+      providerId: resolved.providerUsed,
     })
   } catch (error) {
     next(error)

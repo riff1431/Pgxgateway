@@ -20,8 +20,9 @@ export interface IWalletBridgeConfig {
   checkoutBaseUrl: string
   statusBaseUrl: string
   whiteLabelDomain: string
-  routingMode: 'multi' | 'provider'
+  routingMode: 'multi' | 'provider' | 'selected'
   defaultProvider: string
+  allowedProviders: string[]
   webhookBaseUrl: string
 }
 
@@ -99,8 +100,9 @@ function createWalletBridgeSchemaFields(defaults: {
     checkoutBaseUrl: { type: String, default: defaults.checkoutBaseUrl, trim: true },
     statusBaseUrl: { type: String, default: defaults.statusBaseUrl, trim: true },
     whiteLabelDomain: { type: String, default: '', trim: true },
-    routingMode: { type: String, enum: ['multi', 'provider'], default: 'multi' },
+    routingMode: { type: String, enum: ['multi', 'provider', 'selected'], default: 'multi' },
     defaultProvider: { type: String, default: 'stripe', trim: true },
+    allowedProviders: { type: [String], default: [] },
     webhookBaseUrl: {
       type: String,
       default: 'https://api.pgxgateway.com/api/v1/webhooks/wallet-bridge',

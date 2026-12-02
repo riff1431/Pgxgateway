@@ -15,6 +15,7 @@ import {
   isValidEvmAddress,
   isWalletBridgeProviderId,
   normalizeBaseUrl,
+  sanitizeProviderIds,
 } from '../services/walletBridge.service.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
@@ -119,6 +120,13 @@ function serializeWalletBridgeSettings(
 ) {
   const meta = WALLET_BRIDGE_PROVIDERS[provider]
   const payoutWallet = (saved?.payoutWallet || '').trim()
+  const allowedProviders = sanitizeProviderIds(saved?.allowedProviders)
+  const routingMode: 'multi' | 'provider' | 'selected' =
+    provider === 'paygate' && saved?.routingMode === 'selected'
+      ? 'selected'
+      : saved?.routingMode === 'provider'
+        ? 'provider'
+        : 'multi'
   return {
     enabled: Boolean(saved?.enabled),
     isConfigured: isValidEvmAddress(payoutWallet),
@@ -127,8 +135,9 @@ function serializeWalletBridgeSettings(
     checkoutBaseUrl: normalizeBaseUrl(saved?.checkoutBaseUrl, meta.defaultCheckoutBaseUrl),
     statusBaseUrl: normalizeBaseUrl(saved?.statusBaseUrl, meta.defaultStatusBaseUrl),
     whiteLabelDomain: saved?.whiteLabelDomain || '',
-    routingMode: saved?.routingMode === 'provider' ? 'provider' : 'multi',
+    routingMode,
     defaultProvider: saved?.defaultProvider || 'stripe',
+    allowedProviders,
     webhookBaseUrl: normalizeBaseUrl(saved?.webhookBaseUrl, meta.defaultWebhookBaseUrl),
   }
 }
@@ -148,8 +157,9 @@ function applyWalletBridgeSettingsUpdate(
     checkoutBaseUrl: current.checkoutBaseUrl,
     statusBaseUrl: current.statusBaseUrl,
     whiteLabelDomain: current.whiteLabelDomain,
-    routingMode: current.routingMode === 'provider' ? 'provider' : 'multi',
+    routingMode: current.routingMode,
     defaultProvider: current.defaultProvider,
+    allowedProviders: current.allowedProviders,
     webhookBaseUrl: current.webhookBaseUrl,
   }
 
@@ -172,11 +182,21 @@ function applyWalletBridgeSettingsUpdate(
   if (typeof incoming.whiteLabelDomain === 'string') {
     next.whiteLabelDomain = incoming.whiteLabelDomain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
   }
-  if (incoming.routingMode === 'provider' || incoming.routingMode === 'multi') {
+  if (
+    incoming.routingMode === 'provider' ||
+    incoming.routingMode === 'multi' ||
+    (provider === 'paygate' && incoming.routingMode === 'selected')
+  ) {
     next.routingMode = incoming.routingMode
   }
   if (typeof incoming.defaultProvider === 'string' && incoming.defaultProvider.trim()) {
     next.defaultProvider = incoming.defaultProvider.trim().toLowerCase().slice(0, 40)
+  }
+  if (Array.isArray(incoming.allowedProviders)) {
+    next.allowedProviders = sanitizeProviderIds(incoming.allowedProviders)
+  }
+  if (provider === 'paygate' && next.routingMode === 'selected' && next.allowedProviders.length === 0) {
+    return 'Select at least one Gate 4 rail when using "Selected Rails Only" mode.'
   }
   if (typeof incoming.webhookBaseUrl === 'string' && incoming.webhookBaseUrl.trim()) {
     next.webhookBaseUrl = normalizeBaseUrl(incoming.webhookBaseUrl, meta.defaultWebhookBaseUrl)
