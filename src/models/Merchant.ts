@@ -18,6 +18,7 @@ export interface IMerchantGatewayConfigs {
   onepay?: IMerchantGatewayRule
   paygate?: IMerchantGatewayRule
   card2crypto?: IMerchantGatewayRule
+  ultimate?: IMerchantGatewayRule
 }
 
 export interface IMerchant extends Document {
@@ -102,7 +103,7 @@ export interface IMerchant extends Document {
   refId?: string
   resellerId?: string
   role?: 'sub_merchant' | 'reseller' | 'super_admin'
-  assignedBridge?: 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto'
+  assignedBridge?: 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate'
   gatewayConfigs?: IMerchantGatewayConfigs
   apiKey?: string
   webhookUrl?: string
@@ -373,7 +374,7 @@ const MerchantSchema = new Schema<IMerchant>(
     },
     assignedBridge: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto'],
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate'],
       default: 'marketplace',
       index: true,
     },
@@ -383,6 +384,7 @@ const MerchantSchema = new Schema<IMerchant>(
       onepay: gatewayRuleSchemaDefinition,
       paygate: gatewayRuleSchemaDefinition,
       card2crypto: gatewayRuleSchemaDefinition,
+      ultimate: gatewayRuleSchemaDefinition,
     },
     apiKey: {
       type: String,
@@ -568,6 +570,11 @@ const MerchantSchema = new Schema<IMerchant>(
         reference: { type: String, default: '' },
         status: { type: String, enum: ['completed', 'pending', 'processing', 'failed'], default: 'completed' },
         provider: { type: String, enum: ['manual', 'nowpayments'], default: 'manual' },
+        sourcePool: {
+          type: String,
+          enum: ['general', '1pay_dash', 'polygon_usdc', 'stripe_ecom'],
+          default: 'general',
+        },
         externalBatchId: { type: String, default: '' },
         externalWithdrawalId: { type: String, default: '' },
         currency: { type: String, default: '' },

@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
@@ -10,7 +10,16 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   '1pay',
   'paygate',
   'card2crypto',
+  'ultimate',
 ] as const
+
+export interface IUltimateGatewayConfig {
+  enabled: boolean
+  dedupeWithOnePay: boolean
+  maxPaygateFeePercent: number
+  includeCard2CryptoFallback: boolean
+  enabledSubBridges: string[]
+}
 
 export interface IWalletBridgeConfig {
   enabled: boolean
@@ -57,6 +66,7 @@ export interface ISystemConfig extends Document {
   }
   paygate?: IWalletBridgeConfig
   card2crypto?: IWalletBridgeConfig
+  ultimate?: IUltimateGatewayConfig
   nowPayments?: {
     apiKey: string
     publicKey: string
@@ -180,6 +190,13 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       checkoutBaseUrl: 'https://pay.card2crypto.org',
       statusBaseUrl: 'https://api.card2crypto.org',
     }),
+    ultimate: {
+      enabled: { type: Boolean, default: true },
+      dedupeWithOnePay: { type: Boolean, default: true },
+      maxPaygateFeePercent: { type: Number, default: 3, min: 1, max: 10 },
+      includeCard2CryptoFallback: { type: Boolean, default: true },
+      enabledSubBridges: { type: [String], default: ['1pay', 'paygate', 'card2crypto'] },
+    },
     nowPayments: {
       apiKey: { type: String, default: '', trim: true },
       publicKey: { type: String, default: '', trim: true },

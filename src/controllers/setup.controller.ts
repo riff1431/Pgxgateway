@@ -211,6 +211,20 @@ function applyWalletBridgeSettingsUpdate(
   return null
 }
 
+function serializeUltimateSettings(ult?: ISystemConfig['ultimate']) {
+  const subs = sanitizeProviderIds(ult?.enabledSubBridges)
+  return {
+    enabled: ult?.enabled ?? true,
+    dedupeWithOnePay: ult?.dedupeWithOnePay ?? true,
+    maxPaygateFeePercent:
+      typeof ult?.maxPaygateFeePercent === 'number' && !isNaN(ult.maxPaygateFeePercent)
+        ? Math.min(10, Math.max(1, ult.maxPaygateFeePercent))
+        : 3,
+    includeCard2CryptoFallback: ult?.includeCard2CryptoFallback ?? true,
+    enabledSubBridges: subs.length > 0 ? subs : ['1pay', 'paygate', 'card2crypto'],
+  }
+}
+
 export async function getPlatformSettings(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const config = await getOrCreateSystemConfig()
@@ -242,6 +256,7 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
         onePay: serializeOnePaySettings(config.onePay),
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
+        ultimate: serializeUltimateSettings(config.ultimate),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
           btcAddress: config.cryptoWallets?.btcAddress || '3DyMA7VZavn4iA4m4scrjMHJyaEn1XRmaz',
@@ -472,6 +487,29 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       }
     }
 
+    if (req.body.ultimate && typeof req.body.ultimate === 'object') {
+      const inc = req.body.ultimate as Record<string, unknown>
+      const cur = serializeUltimateSettings(config.ultimate)
+      const subs = Array.isArray(inc.enabledSubBridges)
+        ? sanitizeProviderIds(inc.enabledSubBridges)
+        : cur.enabledSubBridges
+      const maxFee =
+        inc.maxPaygateFeePercent !== undefined && !isNaN(Number(inc.maxPaygateFeePercent))
+          ? Math.min(10, Math.max(1, Number(inc.maxPaygateFeePercent)))
+          : cur.maxPaygateFeePercent
+      config.ultimate = {
+        enabled: typeof inc.enabled === 'boolean' ? inc.enabled : cur.enabled,
+        dedupeWithOnePay: typeof inc.dedupeWithOnePay === 'boolean' ? inc.dedupeWithOnePay : cur.dedupeWithOnePay,
+        maxPaygateFeePercent: maxFee,
+        includeCard2CryptoFallback:
+          typeof inc.includeCard2CryptoFallback === 'boolean'
+            ? inc.includeCard2CryptoFallback
+            : cur.includeCard2CryptoFallback,
+        enabledSubBridges: subs.length > 0 ? subs : ['1pay', 'paygate', 'card2crypto'],
+      }
+      config.markModified('ultimate')
+    }
+
     await config.save()
 
     return res.status(200).json({
@@ -492,6 +530,7 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
         onePay: serializeOnePaySettings(config.onePay),
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
+        ultimate: serializeUltimateSettings(config.ultimate),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
     })

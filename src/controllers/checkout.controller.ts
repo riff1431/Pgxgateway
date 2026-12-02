@@ -15,6 +15,12 @@ import {
   isWalletBridgeProviderId,
   WALLET_BRIDGE_PROVIDERS,
 } from '../services/walletBridge.service.js'
+import {
+  generateUltimateSessionId,
+  getUltimateCheckoutSnapshot,
+  getUltimateDbConfig,
+  resolveUltimateUpstreamRail,
+} from '../services/ultimateCheckout.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 
 export interface BridgeCheckoutParams {
@@ -191,7 +197,47 @@ export async function executeBridgeCheckoutForMerchant(
   let rawSessionId = ''
   let extraTxnMeta: Record<string, unknown> = {}
 
-  if (isWalletBridgeProviderId(assignedBridgeKey)) {
+  if (assignedBridgeKey === 'ultimate') {
+    try {
+      const { config: ultCfg, frontendBaseUrl } = await getUltimateDbConfig()
+      if (!ultCfg.enabled) {
+        return {
+          ok: false,
+          status: 503,
+          body: {
+            success: false,
+            message: 'PGX Ultimate Gateway is currently disabled in Platform Settings.',
+          },
+        }
+      }
+
+      let derivedFrontendOrigin = frontendBaseUrl
+      try {
+        derivedFrontendOrigin = new URL(params.successUrl).origin
+      } catch {
+        // Keep SystemConfig frontendBaseUrl fallback
+      }
+
+      const ultSessionId = generateUltimateSessionId()
+      checkoutUrl = `${derivedFrontendOrigin.replace(/\/+$/, '')}/checkout/ultimate/${encodeURIComponent(ultSessionId)}`
+      rawSessionId = ultSessionId
+      extraTxnMeta = {
+        processor: 'ultimate',
+        ultimateMode: effectiveMode,
+        successUrl: params.successUrl,
+        cancelUrl: params.cancelUrl,
+      }
+    } catch (ultErr: any) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          success: false,
+          message: `PGX Ultimate Gateway error: ${ultErr.message}`,
+        },
+      }
+    }
+  } else if (isWalletBridgeProviderId(assignedBridgeKey)) {
     const providerMeta = WALLET_BRIDGE_PROVIDERS[assignedBridgeKey]
     if (effectiveMode === 'test') {
       return {
@@ -748,6 +794,62 @@ export async function resolveWalletBridgeSessionRail(req: Request, res: Response
       url: resolved.url,
       providerId: resolved.providerUsed,
     })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function getUltimateCheckoutSession(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    if (!sessionId) {
+      return res.status(400).json({ success: false, message: 'Session ID is required.' })
+    }
+
+    const snapshot = await getUltimateCheckoutSnapshot(sessionId)
+    if (!snapshot) {
+      return res.status(404).json({ success: false, message: 'Checkout session not found or expired.' })
+    }
+
+    return res.status(200).json({
+      success: true,
+      session: snapshot,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function resolveUltimateCheckoutRail(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    const targetBridgeRaw = String(req.query.bridge || '').trim().toLowerCase()
+    const providerId = String(req.query.provider || '').trim().toLowerCase()
+    const emailQuery = String(req.query.email || '').trim()
+
+    if (!sessionId || (targetBridgeRaw !== 'paygate' && targetBridgeRaw !== 'card2crypto')) {
+      return res.status(400).json({ success: false, message: 'Valid session ID and bridge are required.' })
+    }
+
+    try {
+      const outcome = await resolveUltimateUpstreamRail({
+        sessionId,
+        targetBridge: targetBridgeRaw,
+        providerId,
+        buyerEmail: emailQuery || undefined,
+      })
+
+      return res.status(200).json({
+        success: true,
+        url: outcome.url,
+        providerId: outcome.providerId,
+      })
+    } catch (err: any) {
+      if (err?.message === 'ALREADY_PAID') {
+        return res.status(409).json({ success: false, message: 'This payment has already been completed.' })
+      }
+      return res.status(400).json({ success: false, message: err?.message || 'Unable to launch card rail.' })
+    }
   } catch (error) {
     next(error)
   }

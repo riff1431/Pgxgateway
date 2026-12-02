@@ -2,7 +2,7 @@ import type { IMerchant, IMerchantGatewayConfigs, IMerchantGatewayRule } from '.
 import type { IResellerConfig } from '../models/ResellerConfig.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 
-export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto'
+export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto' | 'ultimate'
 
 export interface PublicGatewayOption {
   id: BridgeProfile
@@ -40,6 +40,10 @@ const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; descr
   card2crypto: {
     label: 'Global Card Checkout',
     description: 'Worldwide Card, Apple Pay, Google Pay & Local Rails',
+  },
+  ultimate: {
+    label: 'All-in-One Card & Crypto Express',
+    description: 'Cards, Apple Pay, PayPal, Local Wallets & Instant Crypto',
   },
 }
 
@@ -237,7 +241,7 @@ export function resolveGatewaySettlementTerms(
 export function sanitizeGatewayConfigs(raw: unknown): IMerchantGatewayConfigs | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const src = raw as Record<string, unknown>
-  const keys: GatewayConfigKey[] = ['marketplace', 'leads', 'onepay', 'paygate', 'card2crypto']
+  const keys: GatewayConfigKey[] = VALID_BRIDGE_PROFILES.map(bridgeToConfigKey)
   const out: IMerchantGatewayConfigs = {}
 
   for (const key of keys) {
@@ -276,4 +280,58 @@ export function sanitizeGatewayConfigs(raw: unknown): IMerchantGatewayConfigs | 
   }
 
   return out
+}
+
+/**
+ * Syncs a merchant's single active per-gateway rule (including Ultimate #6) when underwriting updates their Offer,
+ * while preserving custom multi-gateway fee splits if 2+ gateways are configured independently.
+ */
+export function syncPrimaryGatewayRuleFromOffer(
+  merchant: { assignedBridge?: BridgeProfile; gatewayConfigs?: IMerchantGatewayConfigs },
+  offer: { rate?: string; settlement?: string; reserve?: string }
+): void {
+  if (!merchant.gatewayConfigs || typeof merchant.gatewayConfigs !== 'object') return
+
+  const keys: GatewayConfigKey[] = VALID_BRIDGE_PROFILES.map(bridgeToConfigKey)
+  const enabledKeys = keys.filter((k) => Boolean(merchant.gatewayConfigs?.[k]?.enabled))
+  if (enabledKeys.length !== 1) return
+
+  const targetRule = merchant.gatewayConfigs[enabledKeys[0]]
+  if (!targetRule) return
+
+  const parsedRate = parseOfferRateString(offer.rate)
+  if (parsedRate.ratePct !== undefined) {
+    targetRule.feeRate = Math.min(100, Math.max(0, parsedRate.ratePct))
+  }
+  if (parsedRate.fixedCents !== undefined) {
+    targetRule.fixedFeeCents = Math.min(10000, Math.max(0, parsedRate.fixedCents))
+  }
+
+  if (typeof offer.settlement === 'string' && offer.settlement.trim()) {
+    const dayMatch = offer.settlement.match(/(\d+)\s*day/i)
+    if (dayMatch) {
+      const days = parseInt(dayMatch[1], 10)
+      if (!isNaN(days)) targetRule.holdDays = Math.min(365, Math.max(0, days))
+    } else if (/instant|same\s*day/i.test(offer.settlement)) {
+      targetRule.holdDays = 0
+    } else if (/daily|next\s*day/i.test(offer.settlement)) {
+      targetRule.holdDays = 1
+    }
+  }
+
+  if (typeof offer.reserve === 'string' && offer.reserve.trim()) {
+    const pctMatch = offer.reserve.match(/(\d+(?:\.\d+)?)\s*%/)
+    if (pctMatch) {
+      const pct = parseFloat(pctMatch[1])
+      if (!isNaN(pct)) {
+        targetRule.reserveRate = Math.min(100, Math.max(0, pct))
+        if (pct === 0) targetRule.reserveDays = 0
+      }
+    }
+    const rDayMatch = offer.reserve.match(/(\d+)\s*day/i)
+    if (rDayMatch) {
+      const rDays = parseInt(rDayMatch[1], 10)
+      if (!isNaN(rDays)) targetRule.reserveDays = Math.min(365, Math.max(0, rDays))
+    }
+  }
 }

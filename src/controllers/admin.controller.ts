@@ -21,7 +21,12 @@ import {
   runAutomatedNowPaymentsPayoutCycle,
   verifyNowPaymentsPayout,
 } from '../services/nowpayments.service.js'
-import { bridgeToConfigKey, getEnabledBridgesForMerchant, sanitizeGatewayConfigs } from '../utils/gatewayRules.js'
+import {
+  bridgeToConfigKey,
+  getEnabledBridgesForMerchant,
+  sanitizeGatewayConfigs,
+  syncPrimaryGatewayRuleFromOffer,
+} from '../utils/gatewayRules.js'
 
 // Admin / Reseller / Super Admin Login
 export async function adminLogin(req: Request, res: Response, next: NextFunction) {
@@ -302,24 +307,28 @@ export async function getApplicationById(req: Request, res: Response, next: Next
   }
 }
 
-// Underwriting Decision: Approve / Reject with Custom Offer
+// Underwriting Decision: Approve / Reject / Update Offer (preserves existing status & offer.accepted when preserveStatus=true)
 export async function reviewApplication(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const { id } = req.params
-    const { status, offer, notes, approveMode, trialHours, assignedBridge } = req.body
-
-    if (!['approved', 'rejected', 'under_review'].includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid status. Must be "approved", "rejected", or "under_review".',
-      })
-    }
+    const { status: requestedStatus, preserveStatus, offer, notes, approveMode, trialHours, assignedBridge } = req.body
 
     const merchant = await Merchant.findById(id)
     if (!merchant) {
       return res.status(404).json({
         success: false,
         message: 'Merchant application not found.',
+      })
+    }
+
+    const previousStatus = merchant.applicationStatus
+    const keepExistingStatus = Boolean(preserveStatus || (!requestedStatus && offer && typeof offer === 'object'))
+    const status = keepExistingStatus ? previousStatus : requestedStatus
+
+    if (!keepExistingStatus && !['approved', 'rejected', 'under_review'].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid status. Must be "approved", "rejected", or "under_review".',
       })
     }
 
@@ -339,6 +348,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       }
     }
 
+    const statusChanged = previousStatus !== status
     merchant.applicationStatus = status
 
     // Ensure unique standardized refId is generated if missing
@@ -351,7 +361,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
     const requestedMode = approveMode === 'live' ? 'live' : 'trial'
     const mode = isSuperAdmin ? requestedMode : 'trial'
 
-    if (status === 'approved') {
+    if (status === 'approved' && (!keepExistingStatus || Boolean(approveMode))) {
       if (mode === 'trial') {
         const duration = Number(trialHours) > 0 ? Number(trialHours) : 24
         merchant.accountMode = 'trial'
@@ -431,6 +441,20 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           merchant.cryptoPayment.amount = parsedFee
         }
       }
+
+      // Automatically sync monthly subscription fee when updated in the offer
+      if (merchant.subscription) {
+        const parsedMonthly = parseFloat(String(merchant.offer.monthlyFee).replace(/[^0-9.]/g, ''))
+        if (!isNaN(parsedMonthly) && parsedMonthly > 0) {
+          merchant.subscription.monthlyFee = parsedMonthly
+        }
+      }
+
+      // Sync single active gateway rule (fee %, flat fee, hold days, reserve) when applicable
+      if (isNowAvailable && offer.syncGatewayRules !== false) {
+        syncPrimaryGatewayRuleFromOffer(merchant, merchant.offer)
+        merchant.markModified('gatewayConfigs')
+      }
     }
 
     const isPlatformRoot =
@@ -449,7 +473,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
     let notifContent = notes || `Your merchant application status is now ${status.toUpperCase()}.`
     const labels = [status === 'approved' ? (mode === 'trial' ? '24h Trial Active' : 'Live Approved') : status === 'rejected' ? 'Declined' : 'Underwriting']
 
-    if (status === 'approved') {
+    if (status === 'approved' && (!keepExistingStatus || statusChanged || Boolean(approveMode))) {
       if (mode === 'trial') {
         notifTitle = 'Application Approved & 24h Integration Trial Active! ⏳'
         notifContent =
@@ -464,11 +488,19 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         labels.push('Offer Active')
       }
     } else if (offerWasProvided && merchant.offer?.isAvailable) {
-      notifTitle = 'Processing Offer Submitted! 📋'
-      notifContent =
-        notes ||
-        `PGX Underwriting has generated your processing offer (${merchant.offer.rate}, ${merchant.offer.volume}). Please view your offer and accept to proceed.`
-      labels.push('Offer Available')
+      if (merchant.offer.accepted) {
+        notifTitle = 'Commercial Terms Updated 📋'
+        notifContent =
+          notes ||
+          `Your processing schedule has been updated (${merchant.offer.rate}, ${merchant.offer.volume}). Changes take effect immediately with no re-acceptance required.`
+        labels.push('Terms Updated')
+      } else {
+        notifTitle = 'Processing Offer Submitted! 📋'
+        notifContent =
+          notes ||
+          `PGX Underwriting has generated your processing offer (${merchant.offer.rate}, ${merchant.offer.volume}). Please view your offer and accept to proceed.`
+        labels.push('Offer Available')
+      }
     } else if (status === 'rejected') {
       notifTitle = 'Application Update'
       notifContent =
@@ -495,20 +527,24 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
     })
 
     // Instant Real-time WebSocket Emission to the Merchant's Room
-    emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
-      applicationStatus: merchant.applicationStatus,
-      currentStep: merchant.currentStep,
-      offer: merchant.offer,
-      accountMode: merchant.accountMode,
-      trial: merchant.trial,
-      refId: merchant.refId,
-      timestamp: new Date().toISOString(),
-    })
+    if (statusChanged || !offerWasProvided) {
+      emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
+        applicationStatus: merchant.applicationStatus,
+        currentStep: merchant.currentStep,
+        offer: merchant.offer,
+        accountMode: merchant.accountMode,
+        trial: merchant.trial,
+        refId: merchant.refId,
+        timestamp: new Date().toISOString(),
+      })
+    }
 
-    emitToMerchant(String(merchant._id), WS_EVENTS.OFFER_UPDATED, {
-      offer: merchant.offer,
-      timestamp: new Date().toISOString(),
-    })
+    if (offerWasProvided) {
+      emitToMerchant(String(merchant._id), WS_EVENTS.OFFER_UPDATED, {
+        offer: merchant.offer,
+        timestamp: new Date().toISOString(),
+      })
+    }
 
     emitToMerchant(String(merchant._id), WS_EVENTS.NEW_NOTIFICATION, {
       notification,
@@ -517,7 +553,10 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
 
     res.status(200).json({
       success: true,
-      message: `Merchant application ${status} successfully.`,
+      message:
+        !statusChanged && offerWasProvided
+          ? 'Processing offer updated seamlessly.'
+          : `Merchant application ${status} successfully.`,
       data: merchant,
     })
   } catch (error) {
@@ -1631,7 +1670,15 @@ export async function markMerchantPayout(req: Request, res: Response, next: Next
       useNowPayments,
       currency,
       verificationCode,
+      sourcePool,
     } = req.body
+
+    const resolvedSourcePool: 'general' | '1pay_dash' | 'polygon_usdc' | 'stripe_ecom' =
+      sourcePool === '1pay_dash' || sourcePool === 'polygon_usdc' || sourcePool === 'stripe_ecom'
+        ? sourcePool
+        : useNowPayments
+          ? 'polygon_usdc'
+          : 'general'
 
     const merchant = await Merchant.findById(merchantId)
     if (!merchant) {
@@ -1714,6 +1761,7 @@ export async function markMerchantPayout(req: Request, res: Response, next: Next
       reference: resolvedReference,
       status,
       provider,
+      sourcePool: resolvedSourcePool,
       externalBatchId,
       externalWithdrawalId,
       currency: resolvedCurrency,
@@ -1794,6 +1842,162 @@ export async function triggerAdminAutoPayoutCycle(_req: Request, res: Response, 
       success: true,
       message: `Evaluated ${summary.evaluatedMerchants} merchants: ${summary.dispatched} dispatched, ${summary.skipped} skipped.`,
       data: summary,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+type TreasuryPoolKey = '1pay_dash' | 'polygon_usdc' | 'stripe_ecom'
+
+function resolveTxnTreasuryPool(txn: { bridgeProfile?: string; metadata?: Record<string, unknown> }): TreasuryPoolKey {
+  const proc = String(txn.metadata?.settledProcessor || txn.bridgeProfile || 'marketplace').toLowerCase()
+  if (proc === '1pay' || proc === 'onepay') return '1pay_dash'
+  if (proc === 'paygate' || proc === 'card2crypto') return 'polygon_usdc'
+  return 'stripe_ecom'
+}
+
+function summarizeMerchantTreasuryPools(
+  txns: Array<{
+    bridgeProfile?: string
+    grossAmount?: number
+    merchantNetAmount?: number
+    settlementStatus?: string
+    metadata?: Record<string, unknown>
+  }>,
+  payoutHistory: Array<{ amount?: number; status?: string; sourcePool?: string }> = []
+) {
+  const buckets: Record<TreasuryPoolKey, { gross: number; netTotal: number; availableNet: number; paid: number; remaining: number; count: number }> = {
+    '1pay_dash': { gross: 0, netTotal: 0, availableNet: 0, paid: 0, remaining: 0, count: 0 },
+    polygon_usdc: { gross: 0, netTotal: 0, availableNet: 0, paid: 0, remaining: 0, count: 0 },
+    stripe_ecom: { gross: 0, netTotal: 0, availableNet: 0, paid: 0, remaining: 0, count: 0 },
+  }
+
+  for (const t of txns) {
+    const pool = resolveTxnTreasuryPool(t)
+    const net = Number(t.merchantNetAmount || 0)
+    buckets[pool].count += 1
+    buckets[pool].gross += Number(t.grossAmount || 0)
+    buckets[pool].netTotal += net
+    if (t.settlementStatus === 'available') {
+      buckets[pool].availableNet += net
+    }
+  }
+
+  let generalPaid = 0
+  for (const p of payoutHistory) {
+    if (p.status === 'failed') continue
+    const amt = Number(p.amount || 0)
+    if (p.sourcePool === '1pay_dash' || p.sourcePool === 'polygon_usdc' || p.sourcePool === 'stripe_ecom') {
+      buckets[p.sourcePool].paid += amt
+    } else {
+      generalPaid += amt
+    }
+  }
+
+  for (const key of ['1pay_dash', 'polygon_usdc', 'stripe_ecom'] as const) {
+    buckets[key].gross = Math.round(buckets[key].gross * 100) / 100
+    buckets[key].netTotal = Math.round(buckets[key].netTotal * 100) / 100
+    buckets[key].availableNet = Math.round(buckets[key].availableNet * 100) / 100
+    buckets[key].paid = Math.round(buckets[key].paid * 100) / 100
+    buckets[key].remaining = Math.max(0, Math.round((buckets[key].netTotal - buckets[key].paid) * 100) / 100)
+  }
+
+  return { pools: buckets, generalUnattributedPaid: Math.round(generalPaid * 100) / 100 }
+}
+
+/**
+ * Returns per-treasury-source balance breakdown for a merchant so admins immediately know
+ * how much to disburse from 1pay.cx Dashboard (#3) vs Polygon USDC Wallet (#4/#5) vs Stripe (#1/#2).
+ */
+export async function getMerchantPayoutSources(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const merchantId = String(req.params.merchantId || '').trim()
+    const merchant = await Merchant.findById(merchantId).select('refId legalName fullName balance payoutHistory payoutSettings')
+    if (!merchant) {
+      return res.status(404).json({ success: false, message: 'Merchant not found.' })
+    }
+
+    const txns = await Transaction.find({
+      merchantId: merchant._id,
+      status: 'succeeded',
+    })
+      .select('bridgeProfile grossAmount merchantNetAmount settlementStatus metadata.settledProcessor')
+      .lean()
+
+    const summary = summarizeMerchantTreasuryPools(txns as any[], (merchant.payoutHistory || []) as any[])
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        merchantId: String(merchant._id),
+        refId: merchant.refId,
+        businessName: merchant.legalName || merchant.fullName,
+        totalNetBalance: Math.round((merchant.balance?.netBalance || 0) * 100) / 100,
+        payoutWallet: merchant.payoutSettings?.cryptoUsdc?.address || '',
+        ...summary,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Lists all merchants who have funds owed from Gateway #3 (1pay.cx) so admin can settle them manually in 1pay dash.
+ */
+export async function getOnePayManualPayoutQueue(_req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const onePayTxns = await Transaction.find({
+      status: 'succeeded',
+      $or: [
+        { 'metadata.settledProcessor': '1pay' },
+        { bridgeProfile: '1pay', 'metadata.settledProcessor': { $exists: false } },
+      ],
+    })
+      .select('merchantId bridgeProfile grossAmount merchantNetAmount settlementStatus metadata.settledProcessor createdAt')
+      .lean()
+
+    const byMerchantId = new Map<string, typeof onePayTxns>()
+    for (const t of onePayTxns) {
+      const mId = String(t.merchantId || '')
+      if (!mId) continue
+      const list = byMerchantId.get(mId) || []
+      list.push(t)
+      byMerchantId.set(mId, list)
+    }
+
+    const merchantIds = Array.from(byMerchantId.keys())
+    const merchants = await Merchant.find({ _id: { $in: merchantIds } })
+      .select('refId legalName fullName businessEmail balance payoutHistory payoutSettings')
+      .lean()
+
+    const rows = merchants.map((m) => {
+      const mTxns = byMerchantId.get(String(m._id)) || []
+      const { pools } = summarizeMerchantTreasuryPools(mTxns as any[], (m.payoutHistory || []) as any[])
+      const p1 = pools['1pay_dash']
+      return {
+        merchantId: String(m._id),
+        refId: m.refId,
+        businessName: m.legalName || m.fullName,
+        email: m.businessEmail,
+        onePayTxnCount: p1.count,
+        onePayGrossUSD: p1.gross,
+        onePayEarnedNetUSD: p1.netTotal,
+        onePayAvailableNowUSD: p1.availableNet,
+        onePayPaidOutUSD: p1.paid,
+        onePayRemainingToPayUSD: Math.min(p1.remaining, Math.max(0, Number(m.balance?.netBalance || 0))),
+        overallNetBalanceUSD: Math.round(Number(m.balance?.netBalance || 0) * 100) / 100,
+        payoutWallet: m.payoutSettings?.cryptoUsdc?.address || '',
+        payoutNetwork: m.payoutSettings?.cryptoUsdc?.network || 'Polygon',
+      }
+    })
+
+    rows.sort((a, b) => b.onePayRemainingToPayUSD - a.onePayRemainingToPayUSD)
+
+    return res.status(200).json({
+      success: true,
+      data: rows,
     })
   } catch (error) {
     next(error)

@@ -22,6 +22,8 @@ import {
   getAdminTransactions,
   getSuperAdminAnalytics,
   markMerchantPayout,
+  getMerchantPayoutSources,
+  getOnePayManualPayoutQueue,
   verifyAdminNowPaymentsPayout,
   getAdminNowPaymentsBalance,
   triggerAdminAutoPayoutCycle,
@@ -72,6 +74,8 @@ router.get('/transactions', getAdminTransactions)
 router.post('/transactions/reconcile-pending', platformAdminOnly, handleReconcilePendingTransactions)
 router.get('/super-analytics', superAdminOnly, getSuperAdminAnalytics)
 router.post('/merchants/:merchantId/payout', markMerchantPayout)
+router.get('/merchants/:merchantId/payout-sources', superAdminOnly, getMerchantPayoutSources)
+router.get('/payouts/1pay-queue', superAdminOnly, getOnePayManualPayoutQueue)
 router.post('/payouts/:batchId/verify', superAdminOnly, verifyAdminNowPaymentsPayout)
 router.get('/payouts/nowpayments-balance', superAdminOnly, getAdminNowPaymentsBalance)
 router.post('/payouts/run-auto-cycle', superAdminOnly, triggerAdminAutoPayoutCycle)

@@ -583,6 +583,9 @@ function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: 
   if (bridgeProfile === 'card2crypto') {
     return { cloakedSku: 'Global Card Checkout', settlementChannel: 'card2crypto_card_to_crypto' }
   }
+  if (bridgeProfile === 'ultimate') {
+    return { cloakedSku: 'Digital Goods & Card Checkout', settlementChannel: 'pgx_ultimate_combined' }
+  }
   return { cloakedSku: 'pgxdigital Software License', settlementChannel: 'pgx_digital_ecom' }
 }
 
@@ -773,7 +776,11 @@ async function settleGatewayTransaction(
   }
 
   const grossCents = Math.round(grossAmount * 100)
-  const activeBridgeProfile: BridgeProfile = detectedBridge || merchant.assignedBridge || 'marketplace'
+  const isUltimate = existingTxn?.bridgeProfile === 'ultimate'
+  const activeBridgeProfile: BridgeProfile = isUltimate
+    ? 'ultimate'
+    : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
+  const settledProcessor = detectedBridge || activeBridgeProfile
   const presentation = resolveBridgePresentation(activeBridgeProfile)
 
   // Per-gateway settlement terms (supports independent % + flat cents, hold days, and reserve per bridge)
@@ -818,93 +825,118 @@ async function settleGatewayTransaction(
 
   let transaction: any
   if (existingTxn && (existingTxn.status === 'pending' || existingTxn.status === 'failed')) {
-    existingTxn.transactionId = transactionId
-    existingTxn.status = 'succeeded'
-    existingTxn.stripeEventId = stripeEventId
-    existingTxn.grossCents = grossCents
-    existingTxn.grossAmount = grossAmount
-    existingTxn.platformFeeRate = platformFeeRate
-    existingTxn.platformFeeAmount = platformFeeAmount
-    existingTxn.platformFeeCents = platformFeeCents
-    existingTxn.resellerFeeRate = resellerFeeRate
-    existingTxn.resellerFeeAmount = resellerFeeAmount
-    existingTxn.resellerFeeCents = resellerFeeCents
-    existingTxn.fixedFeeCents = fixedFeeCents
-    existingTxn.resellerProfitAmount = resellerProfitAmount
-    existingTxn.resellerProfitCents = resellerProfitCents
-    existingTxn.merchantNetAmount = merchantNetAmount
-    existingTxn.merchantNetCents = merchantNetCents
-    existingTxn.tier = merchantTier
-    existingTxn.settlementHoldDays = holdDays
-    existingTxn.settlementEligibleAt = settlementEligibleAt
-    existingTxn.settlementStatus = initialSettlementStatus
-    existingTxn.rollingReserveRate = reserveRate
-    existingTxn.rollingReserveAmount = reserveAmount
-    existingTxn.rollingReserveReleaseAt = rollingReserveReleaseAt
-    existingTxn.rollingReserveStatus = initialReserveStatus
-    existingTxn.customerEmail = customerEmail || existingTxn.customerEmail
-    existingTxn.customerName = customerName || existingTxn.customerName
-    existingTxn.orderId = orderId || existingTxn.orderId
-    existingTxn.bridgeProfile = activeBridgeProfile
-    if (!existingTxn.paymentRef) {
-      existingTxn.paymentRef = resolvedPaymentRef
-    }
     const metaRealProduct = typeof metadata?.realProductName === 'string' ? metadata.realProductName : ''
     const metaCloakedSku = typeof metadata?.cloakedSku === 'string' ? metadata.cloakedSku : ''
-    existingTxn.productName = realProductName || metaRealProduct || (orderId ? `Order #${orderId}` : 'Digital Goods')
-    existingTxn.cloakedProductName = cloakedProductName || metaCloakedSku || presentation.cloakedSku
-    existingTxn.metadata = {
+    const mergedMetadata = {
       ...(existingTxn.metadata || {}),
       ...metadata,
+      settledProcessor,
       fixedFeeCents,
       settlement_channel: presentation.settlementChannel,
     }
-    await existingTxn.save()
-    transaction = existingTxn
-  } else {
-    transaction = await Transaction.create({
-      transactionId,
-      resellerId,
-      merchantId: merchant._id,
-      merchantRefId: merchant.refId,
-      bridgeProfile: activeBridgeProfile,
-      stripeSessionId,
-      stripeEventId,
-      paymentRef: resolvedPaymentRef,
-      currency: normCurrency,
-      grossAmount,
-      grossCents,
-      platformFeeRate,
-      platformFeeAmount,
-      platformFeeCents,
-      resellerFeeRate,
-      resellerFeeAmount,
-      resellerFeeCents,
-      fixedFeeCents,
-      resellerProfitAmount,
-      resellerProfitCents,
-      merchantNetAmount,
-      merchantNetCents,
-      tier: merchantTier,
-      settlementHoldDays: holdDays,
-      settlementEligibleAt,
-      settlementStatus: initialSettlementStatus,
-      rollingReserveRate: reserveRate,
-      rollingReserveAmount: reserveAmount,
-      rollingReserveReleaseAt,
-      rollingReserveStatus: initialReserveStatus,
-      status: 'succeeded',
-      customerEmail,
-      customerName,
-      orderId,
-      productName: realProductName || metadata?.realProductName || (orderId ? `Order #${orderId}` : 'Digital Goods'),
-      cloakedProductName: cloakedProductName || metadata?.cloakedSku || presentation.cloakedSku,
-      metadata: {
-        ...metadata,
-        fixedFeeCents,
-        settlement_channel: presentation.settlementChannel,
+
+    // Atomic transition from pending/failed -> succeeded guarantees only one webhook ever credits balances
+    const claimedTxn = await Transaction.findOneAndUpdate(
+      {
+        _id: existingTxn._id,
+        status: { $in: ['pending', 'failed'] },
       },
-    })
+      {
+        $set: {
+          transactionId,
+          status: 'succeeded',
+          ...(stripeEventId ? { stripeEventId } : {}),
+          grossCents,
+          grossAmount,
+          platformFeeRate,
+          platformFeeAmount,
+          platformFeeCents,
+          resellerFeeRate,
+          resellerFeeAmount,
+          resellerFeeCents,
+          fixedFeeCents,
+          resellerProfitAmount,
+          resellerProfitCents,
+          merchantNetAmount,
+          merchantNetCents,
+          tier: merchantTier,
+          settlementHoldDays: holdDays,
+          settlementEligibleAt,
+          settlementStatus: initialSettlementStatus,
+          rollingReserveRate: reserveRate,
+          rollingReserveAmount: reserveAmount,
+          rollingReserveReleaseAt,
+          rollingReserveStatus: initialReserveStatus,
+          customerEmail: customerEmail || existingTxn.customerEmail,
+          customerName: customerName || existingTxn.customerName,
+          orderId: orderId || existingTxn.orderId,
+          bridgeProfile: activeBridgeProfile,
+          paymentRef: existingTxn.paymentRef || resolvedPaymentRef,
+          productName: realProductName || metaRealProduct || (orderId ? `Order #${orderId}` : 'Digital Goods'),
+          cloakedProductName: cloakedProductName || metaCloakedSku || presentation.cloakedSku,
+          metadata: mergedMetadata,
+        },
+      },
+      { new: true }
+    )
+
+    if (!claimedTxn) {
+      console.log(`[Gateway Settlement] Concurrent duplicate blocked for session ${stripeSessionId}.`)
+      return { status: 200, body: { received: true, duplicate: true, transactionId: existingTxn.transactionId } }
+    }
+    transaction = claimedTxn
+  } else {
+    try {
+      transaction = await Transaction.create({
+        transactionId,
+        resellerId,
+        merchantId: merchant._id,
+        merchantRefId: merchant.refId,
+        bridgeProfile: activeBridgeProfile,
+        stripeSessionId,
+        stripeEventId,
+        paymentRef: resolvedPaymentRef,
+        currency: normCurrency,
+        grossAmount,
+        grossCents,
+        platformFeeRate,
+        platformFeeAmount,
+        platformFeeCents,
+        resellerFeeRate,
+        resellerFeeAmount,
+        resellerFeeCents,
+        fixedFeeCents,
+        resellerProfitAmount,
+        resellerProfitCents,
+        merchantNetAmount,
+        merchantNetCents,
+        tier: merchantTier,
+        settlementHoldDays: holdDays,
+        settlementEligibleAt,
+        settlementStatus: initialSettlementStatus,
+        rollingReserveRate: reserveRate,
+        rollingReserveAmount: reserveAmount,
+        rollingReserveReleaseAt,
+        rollingReserveStatus: initialReserveStatus,
+        status: 'succeeded',
+        customerEmail,
+        customerName,
+        orderId,
+        productName: realProductName || metadata?.realProductName || (orderId ? `Order #${orderId}` : 'Digital Goods'),
+        cloakedProductName: cloakedProductName || metadata?.cloakedSku || presentation.cloakedSku,
+        metadata: {
+          ...metadata,
+          settledProcessor,
+          fixedFeeCents,
+          settlement_channel: presentation.settlementChannel,
+        },
+      })
+    } catch (createErr: any) {
+      if (createErr?.code === 11000) {
+        return { status: 200, body: { received: true, duplicate: true } }
+      }
+      throw createErr
+    }
   }
 
   // Update Merchant Balances
@@ -1046,6 +1078,7 @@ export async function handleOnePayWebhook(req: Request, res: Response): Promise<
     const existingTxn = await Transaction.findOne({
       $or: [
         { stripeSessionId: onePayPaymentId },
+        { 'metadata.onePayPaymentId': onePayPaymentId },
         ...(reference ? [{ paymentRef: reference }] : []),
       ],
     }).sort({ createdAt: -1 })
@@ -1091,6 +1124,19 @@ export async function handleOnePayWebhook(req: Request, res: Response): Promise<
       resolvedStatus === 'failed' ||
       resolvedStatus === 'expired'
     ) {
+      if (existingTxn.bridgeProfile === 'ultimate') {
+        existingTxn.metadata = {
+          ...(existingTxn.metadata || {}),
+          subAttempts: {
+            ...((existingTxn.metadata?.subAttempts as Record<string, unknown>) || {}),
+            onepay: resolvedStatus || eventName || 'failed',
+          },
+        }
+        await existingTxn.save()
+        res.status(200).json({ received: true, subAttemptUpdated: 'onepay', ultimatePreservedPending: true })
+        return
+      }
+
       const result = await markTransactionFailed({
         stripeSessionId: existingTxn.stripeSessionId || onePayPaymentId,
         stripeEventId: eventId || undefined,
@@ -1156,8 +1202,10 @@ export async function handleWalletBridgeCallback(req: Request, res: Response): P
     }
 
     const existingTxn = await Transaction.findOne({
-      stripeSessionId: nonce,
-      bridgeProfile: providerRaw,
+      $or: [
+        { stripeSessionId: nonce, bridgeProfile: providerRaw },
+        { [`metadata.${providerRaw}Nonce`]: nonce, bridgeProfile: 'ultimate' },
+      ],
     }).sort({ createdAt: -1 })
 
     if (!existingTxn) {
@@ -1165,14 +1213,18 @@ export async function handleWalletBridgeCallback(req: Request, res: Response): P
       return
     }
 
-    const expectedSecret = String(existingTxn.metadata?.callbackSecret || '')
+    const expectedSecret = String(
+      existingTxn.metadata?.[`${providerRaw}CallbackSecret`] ?? existingTxn.metadata?.callbackSecret ?? ''
+    )
     if (!verifyTimingSafeSecret(expectedSecret, token)) {
       console.warn(`[WalletBridge Callback:${providerRaw}] Rejected invalid token for session=${nonce}`)
       res.status(401).json({ error: 'Invalid callback verification token.' })
       return
     }
 
-    const expectedPolygonAddress = String(existingTxn.metadata?.polygonAddressIn || '').trim()
+    const expectedPolygonAddress = String(
+      existingTxn.metadata?.[`${providerRaw}PolygonAddressIn`] ?? existingTxn.metadata?.polygonAddressIn ?? ''
+    ).trim()
     if (
       addressInQuery &&
       expectedPolygonAddress &&
@@ -1186,7 +1238,9 @@ export async function handleWalletBridgeCallback(req: Request, res: Response): P
     }
 
     // Authoritative check against upstream payment-status endpoint using stored ipn_token
-    const ipnToken = String(existingTxn.metadata?.ipnToken || '').trim()
+    const ipnToken = String(
+      existingTxn.metadata?.[`${providerRaw}IpnToken`] ?? existingTxn.metadata?.ipnToken ?? ''
+    ).trim()
     const statusCheck: Awaited<ReturnType<typeof verifyWalletBridgePaymentStatus>> = ipnToken
       ? await verifyWalletBridgePaymentStatus(providerRaw, ipnToken)
       : { reachable: false }
@@ -1216,7 +1270,7 @@ export async function handleWalletBridgeCallback(req: Request, res: Response): P
     }
 
     const outcome = await settleGatewayTransaction({
-      stripeSessionId: nonce,
+      stripeSessionId: existingTxn.stripeSessionId || nonce,
       stripeEventId: txidOut || statusCheck.txidOut || txidIn || `wb_${nonce}`,
       merchantRefId: existingTxn.merchantRefId,
       resellerId: String(existingTxn.resellerId || 'admin_root'),
@@ -1651,6 +1705,74 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
   for (const txn of pendingTxns) {
     checked++
     if (!txn.stripeSessionId) continue
+
+    if (txn.bridgeProfile === 'ultimate') {
+      try {
+        let settled = false
+        const ageMs = Date.now() - new Date(txn.createdAt).getTime()
+
+        const onePayId = String(txn.metadata?.onePayPaymentId || '').trim()
+        if (onePayId) {
+          const payment = await getOnePayPayment(onePayId, txn.metadata?.onePayMode as 'test' | 'live' | undefined)
+          if (payment && String(payment.status || '').toLowerCase() === 'paid') {
+            await settleGatewayTransaction({
+              stripeSessionId: txn.stripeSessionId,
+              merchantRefId: txn.merchantRefId,
+              resellerId: String(txn.resellerId || 'admin_root'),
+              orderId: txn.orderId || '',
+              grossAmount: typeof payment.amount === 'number' && payment.amount > 0 ? payment.amount : txn.grossAmount,
+              currency: String(payment.currency || txn.currency || 'USD').toUpperCase(),
+              customerEmail: payment.email || txn.customerEmail,
+              detectedBridge: '1pay',
+              metadata: { processor: '1pay', reconciled: true, onePayAsset: payment.asset, onePayTxidOut: payment.txidOut },
+            })
+            settled = true
+          }
+        }
+
+        if (!settled) {
+          for (const subBridge of ['paygate', 'card2crypto'] as const) {
+            const subIpn = String(txn.metadata?.[`${subBridge}IpnToken`] || '').trim()
+            if (!subIpn) continue
+            const check = await verifyWalletBridgePaymentStatus(subBridge, subIpn)
+            if (check.reachable && check.status === 'paid') {
+              await settleGatewayTransaction({
+                stripeSessionId: txn.stripeSessionId,
+                stripeEventId: check.txidOut || `wb_rec_${txn.stripeSessionId}`,
+                merchantRefId: txn.merchantRefId,
+                resellerId: String(txn.resellerId || 'admin_root'),
+                orderId: txn.orderId || '',
+                grossAmount: txn.grossAmount,
+                currency: txn.currency || 'USD',
+                customerEmail: txn.customerEmail,
+                detectedBridge: subBridge,
+                metadata: { processor: subBridge, reconciled: true, wbValueCoin: check.valueCoin, wbTxidOut: check.txidOut, wbCoin: check.coin },
+              })
+              settled = true
+              break
+            }
+          }
+        }
+
+        if (!settled && ageMs > maxSessionAgeMs) {
+          const result = await markTransactionFailed({
+            stripeSessionId: txn.stripeSessionId,
+            merchantRefId: txn.merchantRefId,
+            resellerId: String(txn.resellerId || 'admin_root'),
+            orderId: txn.orderId,
+            grossAmount: txn.grossAmount,
+            currency: txn.currency,
+            bridgeProfile: 'ultimate',
+            failureReason: 'PGX Ultimate checkout expired without payment',
+            declineCode: 'payment.expired',
+          })
+          if (result.updated) markedFailed++
+        }
+      } catch (err: any) {
+        console.warn(`[Reconcile Pending] Failed to check ultimate session ${txn.stripeSessionId}: ${err.message}`)
+      }
+      continue
+    }
 
     if (isWalletBridgeProviderId(txn.bridgeProfile || '')) {
       const wbProvider = txn.bridgeProfile as 'paygate' | 'card2crypto'

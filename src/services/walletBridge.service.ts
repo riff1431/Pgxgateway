@@ -211,29 +211,20 @@ export async function buildWalletBridgeRedirectUrl(params: {
 }
 
 /**
- * Generates an encrypted receiving address via /control/wallet.php and constructs
- * either a direct provider URL (/process-payment.php) or smart multi-provider URL (/pay.php).
+ * Calls upstream /control/wallet.php once and returns encrypted address_in + tracking metadata.
  */
-export async function createWalletBridgePayment(params: {
+export async function allocateWalletBridgeAddress(params: {
   provider: WalletBridgeProviderId
-  amount: number
-  currency?: string
   merchantRefId?: string
   orderId?: string
-  customerEmail?: string
-  preferredProvider?: string
-  frontendOrigin?: string
 }): Promise<{
   sessionId: string
-  checkoutUrl: string
   addressInEnc: string
   polygonAddressIn: string
   ipnToken: string
   callbackSecret: string
-  routingMode: 'multi' | 'provider' | 'selected'
-  providerUsed: string
 }> {
-  const { meta, config, frontendBaseUrl } = await getWalletBridgeDbConfig(params.provider)
+  const { meta, config } = await getWalletBridgeDbConfig(params.provider)
 
   if (!config.enabled) {
     throw new Error(`${meta.displayName} gateway is disabled in Platform Settings.`)
@@ -282,19 +273,63 @@ export async function createWalletBridgePayment(params: {
     throw new Error(`${meta.displayName} returned an invalid response without address_in.`)
   }
 
+  return {
+    sessionId: nonce,
+    addressInEnc: walletData.address_in,
+    polygonAddressIn: (walletData.polygon_address_in || '').trim(),
+    ipnToken: (walletData.ipn_token || '').trim(),
+    callbackSecret,
+  }
+}
+
+/**
+ * Generates an encrypted receiving address via /control/wallet.php and constructs
+ * either a direct provider URL (/process-payment.php) or smart multi-provider URL (/pay.php).
+ */
+export async function createWalletBridgePayment(params: {
+  provider: WalletBridgeProviderId
+  amount: number
+  currency?: string
+  merchantRefId?: string
+  orderId?: string
+  customerEmail?: string
+  preferredProvider?: string
+  frontendOrigin?: string
+}): Promise<{
+  sessionId: string
+  checkoutUrl: string
+  addressInEnc: string
+  polygonAddressIn: string
+  ipnToken: string
+  callbackSecret: string
+  routingMode: 'multi' | 'provider' | 'selected'
+  providerUsed: string
+}> {
+  const { config, frontendBaseUrl } = await getWalletBridgeDbConfig(params.provider)
+  const alloc = await allocateWalletBridgeAddress({
+    provider: params.provider,
+    merchantRefId: params.merchantRefId,
+    orderId: params.orderId,
+  })
+
   const rawCurrency = (params.currency || 'USD').trim().toUpperCase().slice(0, 3) || 'USD'
   const checkoutAmount = Math.round(params.amount * 100) / 100
 
   // Gate 4 'selected' mode renders PGX's own branded rail-picker page showing ONLY Admin-chosen rails
-  if (params.provider === 'paygate' && config.routingMode === 'selected' && config.allowedProviders.length > 0 && !params.preferredProvider) {
+  if (
+    params.provider === 'paygate' &&
+    config.routingMode === 'selected' &&
+    config.allowedProviders.length > 0 &&
+    !params.preferredProvider
+  ) {
     const baseOrigin = normalizeBaseUrl(params.frontendOrigin, frontendBaseUrl)
     return {
-      sessionId: nonce,
-      checkoutUrl: `${baseOrigin}/checkout/wallet/${encodeURIComponent(nonce)}`,
-      addressInEnc: walletData.address_in,
-      polygonAddressIn: (walletData.polygon_address_in || '').trim(),
-      ipnToken: (walletData.ipn_token || '').trim(),
-      callbackSecret,
+      sessionId: alloc.sessionId,
+      checkoutUrl: `${baseOrigin}/checkout/wallet/${encodeURIComponent(alloc.sessionId)}`,
+      addressInEnc: alloc.addressInEnc,
+      polygonAddressIn: alloc.polygonAddressIn,
+      ipnToken: alloc.ipnToken,
+      callbackSecret: alloc.callbackSecret,
       routingMode: 'selected',
       providerUsed: 'selected',
     }
@@ -304,7 +339,7 @@ export async function createWalletBridgePayment(params: {
     params.provider === 'paygate' && (Boolean(params.preferredProvider?.trim()) || config.routingMode === 'provider')
 
   if (!useDirect) {
-    const encodedAddress = preserveOrEncodeParam(walletData.address_in)
+    const encodedAddress = preserveOrEncodeParam(alloc.addressInEnc)
     const encodedEmail = encodeURIComponent((params.customerEmail || '').trim() || 'buyer@pgxgateway.com')
     let payUrl =
       `${config.checkoutBaseUrl}/pay.php` +
@@ -316,12 +351,12 @@ export async function createWalletBridgePayment(params: {
       payUrl += `&domain=${encodeURIComponent(config.whiteLabelDomain)}`
     }
     return {
-      sessionId: nonce,
+      sessionId: alloc.sessionId,
       checkoutUrl: payUrl,
-      addressInEnc: walletData.address_in,
-      polygonAddressIn: (walletData.polygon_address_in || '').trim(),
-      ipnToken: (walletData.ipn_token || '').trim(),
-      callbackSecret,
+      addressInEnc: alloc.addressInEnc,
+      polygonAddressIn: alloc.polygonAddressIn,
+      ipnToken: alloc.ipnToken,
+      callbackSecret: alloc.callbackSecret,
       routingMode: 'multi',
       providerUsed: 'multi',
     }
@@ -330,7 +365,7 @@ export async function createWalletBridgePayment(params: {
   const direct = await buildWalletBridgeRedirectUrl({
     provider: params.provider,
     config,
-    addressInEnc: walletData.address_in,
+    addressInEnc: alloc.addressInEnc,
     amount: checkoutAmount,
     currency: rawCurrency,
     customerEmail: params.customerEmail,
@@ -338,12 +373,12 @@ export async function createWalletBridgePayment(params: {
   })
 
   return {
-    sessionId: nonce,
+    sessionId: alloc.sessionId,
     checkoutUrl: direct.url,
-    addressInEnc: walletData.address_in,
-    polygonAddressIn: (walletData.polygon_address_in || '').trim(),
-    ipnToken: (walletData.ipn_token || '').trim(),
-    callbackSecret,
+    addressInEnc: alloc.addressInEnc,
+    polygonAddressIn: alloc.polygonAddressIn,
+    ipnToken: alloc.ipnToken,
+    callbackSecret: alloc.callbackSecret,
     routingMode: direct.routingMode,
     providerUsed: direct.providerUsed,
   }
