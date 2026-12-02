@@ -9,9 +9,10 @@ import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfi
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
   buildWalletBridgeRedirectUrl,
+  checkWalletBridgeLiveHealth,
   createWalletBridgePayment,
-  fetchWalletBridgeUpstreamProviders,
   getWalletBridgeDbConfig,
+  isAmountEligibleForMinLimit,
   isWalletBridgeProviderId,
   WALLET_BRIDGE_PROVIDERS,
 } from '../services/walletBridge.service.js'
@@ -697,29 +698,47 @@ export async function getWalletBridgeSession(req: Request, res: Response, next: 
     }
 
     const provider = txn.bridgeProfile as 'paygate' | 'card2crypto'
-    const [{ config }, merchant, upstream] = await Promise.all([
+    const hasExistingAddress = Boolean(String(txn.metadata?.addressInEnc || '').trim())
+    const [{ config }, merchant, health] = await Promise.all([
       getWalletBridgeDbConfig(provider),
       Merchant.findById(txn.merchantId).select('legalName fullName'),
-      fetchWalletBridgeUpstreamProviders(provider).catch(() => ({
-        source: 'fallback' as const,
-        providers: [],
-      })),
+      checkWalletBridgeLiveHealth(provider, {
+        requireWalletAllocation: !hasExistingAddress,
+      }).catch(() => null),
     ])
 
-    const upstreamMap = new Map(upstream.providers.map((p) => [p.id.toLowerCase(), p]))
+    const activeMap = new Map(
+      (health?.activeProviders || []).map((p) => [p.id.toLowerCase(), p])
+    )
     const configuredIds = config.allowedProviders.length > 0 ? config.allowedProviders : ['stripe']
+    const orderCurrency = txn.currency || 'USD'
 
-    const rails = configuredIds.map((id) => {
-      const up = upstreamMap.get(id)
-      const friendly = RAIL_FRIENDLY_LABELS[id]
-      return {
-        id,
-        label: friendly?.label || up?.provider_name || id.toUpperCase(),
-        subtitle: friendly?.subtitle || 'Secure Card & Digital Wallet Processing',
-        minAmount: up?.minimum_amount,
-        minCurrency: up?.minimum_currency,
-      }
-    })
+    const railsRaw =
+      health?.healthy && activeMap.size > 0
+        ? await Promise.all(
+            configuredIds.map(async (id) => {
+              const up = activeMap.get(id.toLowerCase())
+              if (!up) return null
+              const minOk = await isAmountEligibleForMinLimit(
+                txn.grossAmount,
+                orderCurrency,
+                up.minimum_amount,
+                up.minimum_currency
+              )
+              if (!minOk) return null
+              const friendly = RAIL_FRIENDLY_LABELS[id]
+              return {
+                id,
+                label: friendly?.label || up.provider_name || id.toUpperCase(),
+                subtitle: friendly?.subtitle || 'Secure Card & Digital Wallet Processing',
+                minAmount: up.minimum_amount,
+                minCurrency: up.minimum_currency,
+              }
+            })
+          )
+        : []
+
+    const rails = railsRaw.filter((r): r is NonNullable<typeof r> => r !== null)
 
     const isCompleted = txn.status === 'succeeded' || (txn.status as string) === 'completed'
 

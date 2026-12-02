@@ -6,8 +6,9 @@ import { createOnePayPayment } from './onepay.service.js'
 import {
   allocateWalletBridgeAddress,
   buildWalletBridgeRedirectUrl,
-  fetchWalletBridgeUpstreamProviders,
+  checkWalletBridgeLiveHealth,
   getWalletBridgeDbConfig,
+  isAmountEligibleForMinLimit,
   normalizeBaseUrl,
   sanitizeProviderIds,
 } from './walletBridge.service.js'
@@ -149,22 +150,29 @@ async function ensureUltimateOnePaySubSession(
 }
 
 /**
- * Computes eligible low-cost Gate 4 (PayGate) rails after filtering >maxFee% and #3 overlaps.
+ * Computes live, healthy, low-cost Gate 4 (PayGate) rails after verifying upstream availability,
+ * order minimum thresholds, >maxFee% filtering, and Gateway #3 deduplication.
  */
-async function resolveEligibleUltimatePaygateRails(ultimateCfg: IUltimateGatewayConfig) {
+async function resolveEligibleUltimatePaygateRails(
+  ultimateCfg: IUltimateGatewayConfig,
+  context?: { amount?: number; currency?: string; hasExistingAddress?: boolean }
+) {
   const { config: paygateCfg } = await getWalletBridgeDbConfig('paygate')
   if (!paygateCfg.enabled || !paygateCfg.isConfigured) {
     return []
   }
 
-  const upstream = await fetchWalletBridgeUpstreamProviders('paygate').catch(() => ({
-    source: 'fallback' as const,
-    providers: [],
-  }))
+  const health = await checkWalletBridgeLiveHealth('paygate', {
+    requireWalletAllocation: !context?.hasExistingAddress,
+  }).catch(() => null)
 
-  const activeItems = upstream.providers.filter((item) => {
+  if (!health?.healthy || health.activeProviders.length === 0) {
+    return []
+  }
+
+  const candidateItems = health.activeProviders.filter((item) => {
     const status = String(item.status || '').toLowerCase()
-    if (status !== 'active' && status !== 'documented') return false
+    if (status !== 'active') return false
 
     const id = item.id.toLowerCase()
     if (
@@ -182,18 +190,35 @@ async function resolveEligibleUltimatePaygateRails(ultimateCfg: IUltimateGateway
     return parsedFee <= ultimateCfg.maxPaygateFeePercent
   })
 
-  return activeItems.map((item) => {
-    const id = item.id.toLowerCase()
-    const friendly = PAYGATE_FRIENDLY_RAIL_LABELS[id]
-    return {
-      id,
-      source: 'paygate' as const,
-      label: friendly?.label || item.provider_name || id.toUpperCase(),
-      subtitle: friendly?.subtitle || 'Direct Card & Wallet Processing',
-      minAmount: item.minimum_amount,
-      minCurrency: item.minimum_currency,
-    }
-  })
+  const filteredItems = await Promise.all(
+    candidateItems.map(async (item) => {
+      if (typeof context?.amount === 'number' && context.amount > 0) {
+        const minOk = await isAmountEligibleForMinLimit(
+          context.amount,
+          context.currency || 'USD',
+          item.minimum_amount,
+          item.minimum_currency
+        )
+        if (!minOk) return null
+      }
+      return item
+    })
+  )
+
+  return filteredItems
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .map((item) => {
+      const id = item.id.toLowerCase()
+      const friendly = PAYGATE_FRIENDLY_RAIL_LABELS[id]
+      return {
+        id,
+        source: 'paygate' as const,
+        label: friendly?.label || item.provider_name || id.toUpperCase(),
+        subtitle: friendly?.subtitle || 'Direct Card & Wallet Processing',
+        minAmount: item.minimum_amount,
+        minCurrency: item.minimum_currency,
+      }
+    })
 }
 
 export async function getUltimateCheckoutSnapshot(sessionId: string) {
@@ -206,9 +231,10 @@ export async function getUltimateCheckoutSnapshot(sessionId: string) {
     return null
   }
 
-  const [{ config: ultCfg }, merchant] = await Promise.all([
+  const [{ config: ultCfg }, merchant, { config: c2cCfg }] = await Promise.all([
     getUltimateDbConfig(),
     Merchant.findById(txn.merchantId).select('legalName fullName accountMode'),
+    getWalletBridgeDbConfig('card2crypto'),
   ])
 
   const effectiveMode: 'test' | 'live' =
@@ -216,27 +242,12 @@ export async function getUltimateCheckoutSnapshot(sessionId: string) {
 
   const activeSet = new Set(ultCfg.enabledSubBridges)
   const isSettled = txn.status === 'succeeded' || (txn.status as string) === 'completed'
+  const hasExistingPaygateAddr = Boolean(String(txn.metadata?.paygateAddressInEnc || '').trim())
+  const hasExistingC2cAddr = Boolean(String(txn.metadata?.card2cryptoAddressInEnc || '').trim())
 
-  let onePaySession: { paymentId: string; apiBase: string } | null = null
-  if (!isSettled && activeSet.has('1pay')) {
-    onePaySession = await ensureUltimateOnePaySubSession(
-      txn,
-      effectiveMode,
-      typeof txn.metadata?.successUrl === 'string' ? txn.metadata.successUrl : undefined,
-      typeof txn.metadata?.cancelUrl === 'string' ? txn.metadata.cancelUrl : undefined
-    ).catch((err) => {
-      console.warn(`[Ultimate] Non-fatal 1pay pre-init notice: ${err.message}`)
-      return null
-    })
-  }
-
-  const paygateRails =
-    !isSettled && effectiveMode === 'live' && activeSet.has('paygate')
-      ? await resolveEligibleUltimatePaygateRails(ultCfg)
-      : []
-
-  const { config: c2cCfg } = await getWalletBridgeDbConfig('card2crypto')
-  const card2cryptoFallbackEnabled = Boolean(
+  const shouldTryOnePay = !isSettled && activeSet.has('1pay')
+  const shouldTryPaygate = !isSettled && effectiveMode === 'live' && activeSet.has('paygate')
+  const shouldTryC2c = Boolean(
     !isSettled &&
       effectiveMode === 'live' &&
       activeSet.has('card2crypto') &&
@@ -244,6 +255,34 @@ export async function getUltimateCheckoutSnapshot(sessionId: string) {
       c2cCfg.enabled &&
       c2cCfg.isConfigured
   )
+
+  const [onePaySession, paygateRails, c2cHealth] = await Promise.all([
+    shouldTryOnePay
+      ? ensureUltimateOnePaySubSession(
+          txn,
+          effectiveMode,
+          typeof txn.metadata?.successUrl === 'string' ? txn.metadata.successUrl : undefined,
+          typeof txn.metadata?.cancelUrl === 'string' ? txn.metadata.cancelUrl : undefined
+        ).catch((err) => {
+          console.warn(`[Ultimate] Non-fatal 1pay pre-init notice: ${err.message}`)
+          return null
+        })
+      : Promise.resolve(null),
+    shouldTryPaygate
+      ? resolveEligibleUltimatePaygateRails(ultCfg, {
+          amount: txn.grossAmount,
+          currency: txn.currency || 'USD',
+          hasExistingAddress: hasExistingPaygateAddr,
+        })
+      : Promise.resolve([]),
+    shouldTryC2c
+      ? checkWalletBridgeLiveHealth('card2crypto', {
+          requireWalletAllocation: !hasExistingC2cAddr,
+        }).catch(() => null)
+      : Promise.resolve(null),
+  ])
+
+  const card2cryptoFallbackEnabled = Boolean(shouldTryC2c && c2cHealth?.healthy)
 
   return {
     sessionId,
@@ -292,19 +331,25 @@ export async function resolveUltimateUpstreamRail(params: {
 
   const bridge = params.targetBridge
   const metaPrefix = bridge === 'paygate' ? 'paygate' : 'card2crypto'
+  let addressInEnc = String(txn.metadata?.[`${metaPrefix}AddressInEnc`] || '').trim()
 
   let targetProvider = (params.providerId || 'smart').trim().toLowerCase()
   if (bridge === 'paygate') {
-    const eligible = await resolveEligibleUltimatePaygateRails(ultCfg)
+    const eligible = await resolveEligibleUltimatePaygateRails(ultCfg, {
+      amount: txn.grossAmount,
+      currency: txn.currency || 'USD',
+      hasExistingAddress: Boolean(addressInEnc),
+    })
     if (!eligible.some((r) => r.id === targetProvider)) {
-      throw new Error('Selected card option is not available for this checkout.')
+      throw new Error(
+        'This payment option is temporarily busy due to upstream maintenance. Please choose another Express option or Pay with Crypto.'
+      )
     }
   } else {
     targetProvider = 'smart'
   }
 
   const { config: bridgeCfg } = await getWalletBridgeDbConfig(bridge)
-  let addressInEnc = String(txn.metadata?.[`${metaPrefix}AddressInEnc`] || '').trim()
 
   if (!addressInEnc) {
     const alloc = await allocateWalletBridgeAddress({

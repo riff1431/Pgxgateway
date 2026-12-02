@@ -81,6 +81,42 @@ async function fetchJsonAcrossMirrors<T>(
   return { ok: false, lastStatus, lastError }
 }
 
+async function raceJsonAcrossMirrors<T>(
+  bases: string[],
+  urlsForBase: (base: string) => string[],
+  timeoutMs = 4500
+): Promise<{ ok: true; endpoint: string; data: T } | { ok: false; lastError?: string }> {
+  const endpoints = Array.from(new Set(bases.flatMap(urlsForBase)))
+  if (endpoints.length === 0) {
+    return { ok: false, lastError: 'No endpoints configured' }
+  }
+
+  try {
+    return await Promise.any(
+      endpoints.map(async (endpoint) => {
+        const resp = await fetch(endpoint, {
+          method: 'GET',
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`)
+        }
+        const data = (await resp.json().catch(() => null)) as T | null
+        if (data === null) {
+          throw new Error('Invalid JSON response')
+        }
+        return { ok: true as const, endpoint, data }
+      })
+    )
+  } catch (err: any) {
+    const firstMsg =
+      Array.isArray(err?.errors) && err.errors.length > 0
+        ? String(err.errors[0]?.message || err.errors[0])
+        : err?.message || 'All mirrors failed'
+    return { ok: false, lastError: firstMsg }
+  }
+}
+
 export interface UpstreamCardProviderItem {
   id: string
   provider_name: string
@@ -391,6 +427,10 @@ export async function allocateWalletBridgeAddress(params: {
   )
 
   if (!walletResult.ok) {
+    markWalletBridgeUnhealthy(
+      params.provider,
+      `Wallet allocation HTTP ${walletResult.lastStatus || 'network'}`
+    )
     console.error(
       `[WalletBridge:${params.provider}] Wallet allocation failed across mirrors (${walletResult.lastStatus || 'network'}): ${String(walletResult.lastError || '').slice(0, 300)}`
     )
@@ -402,6 +442,7 @@ export async function allocateWalletBridgeAddress(params: {
   const walletData = walletResult.data
 
   if (!walletData?.address_in) {
+    markWalletBridgeUnhealthy(params.provider, 'Missing address_in from upstream wallet response')
     console.error(`[WalletBridge:${params.provider}] Invalid upstream response without address_in.`)
     throw new Error('This payment option is temporarily unavailable. Please choose another option.')
   }
@@ -646,4 +687,216 @@ export async function fetchWalletBridgeUpstreamProviders(provider: WalletBridgeP
       { id: 'googlepay', provider_name: 'Google Pay', status: 'documented', fees: '5%', minimum_currency: 'USD', minimum_amount: 10 },
     ],
   }
+}
+
+export interface WalletBridgeLiveHealth {
+  healthy: boolean
+  checkedAt: number
+  apiReachable: boolean
+  walletAllocatable: boolean
+  checkoutReachable: boolean
+  activeProviders: UpstreamCardProviderItem[]
+  reason?: string
+}
+
+interface CachedLiveHealthEntry extends Omit<WalletBridgeLiveHealth, 'healthy'> {
+  expiresAt: number
+}
+
+const LIVE_HEALTH_OK_TTL_MS = 45_000
+const LIVE_HEALTH_DOWN_TTL_MS = 20_000
+const liveHealthCache = new Map<WalletBridgeProviderId, CachedLiveHealthEntry>()
+const liveHealthInFlight = new Map<WalletBridgeProviderId, Promise<CachedLiveHealthEntry>>()
+
+function evaluateLiveHealth(
+  entry: CachedLiveHealthEntry,
+  requireWalletAllocation: boolean
+): WalletBridgeLiveHealth {
+  const healthy =
+    entry.apiReachable &&
+    entry.checkoutReachable &&
+    entry.activeProviders.length > 0 &&
+    (!requireWalletAllocation || entry.walletAllocatable)
+  return {
+    healthy,
+    checkedAt: entry.checkedAt,
+    apiReachable: entry.apiReachable,
+    walletAllocatable: entry.walletAllocatable,
+    checkoutReachable: entry.checkoutReachable,
+    activeProviders: entry.activeProviders,
+    reason: entry.reason,
+  }
+}
+
+/**
+ * Immediately marks a bridge unhealthy for a short cooldown window after a runtime allocation failure.
+ */
+export function markWalletBridgeUnhealthy(provider: WalletBridgeProviderId, reason?: string): void {
+  const prev = liveHealthCache.get(provider)
+  liveHealthCache.set(provider, {
+    checkedAt: Date.now(),
+    expiresAt: Date.now() + LIVE_HEALTH_DOWN_TTL_MS,
+    apiReachable: prev?.apiReachable ?? false,
+    walletAllocatable: false,
+    checkoutReachable: prev?.checkoutReachable ?? false,
+    activeProviders: [],
+    reason: reason || 'Upstream allocation failed',
+  })
+  upstreamProvidersCache.delete(provider)
+}
+
+/**
+ * Clears cached live health state (used by diagnostics/tests).
+ */
+export function clearWalletBridgeHealthCache(provider?: WalletBridgeProviderId): void {
+  if (provider) {
+    liveHealthCache.delete(provider)
+    liveHealthInFlight.delete(provider)
+    return
+  }
+  liveHealthCache.clear()
+  liveHealthInFlight.clear()
+}
+
+async function probeCheckoutOriginReachable(checkoutBaseUrl: string, timeoutMs = 4500): Promise<boolean> {
+  try {
+    const resp = await fetch(`${checkoutBaseUrl.replace(/\/+$/, '')}/`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    return resp.status > 0 && resp.status < 500
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Performs a cached, single-flight live health probe across provider-status, wallet.php allocation,
+ * and the white-label checkout host so buyer checkouts hide unavailable upstream rails automatically.
+ */
+export async function checkWalletBridgeLiveHealth(
+  provider: WalletBridgeProviderId,
+  options: { requireWalletAllocation?: boolean; forceRefresh?: boolean } = {}
+): Promise<WalletBridgeLiveHealth> {
+  const requireWalletAllocation = options.requireWalletAllocation !== false
+  const cached = liveHealthCache.get(provider)
+  if (!options.forceRefresh && cached && Date.now() < cached.expiresAt) {
+    return evaluateLiveHealth(cached, requireWalletAllocation)
+  }
+
+  const { config } = await getWalletBridgeDbConfig(provider)
+  if (!config.enabled || !config.isConfigured) {
+    const disabledEntry: CachedLiveHealthEntry = {
+      checkedAt: Date.now(),
+      expiresAt: Date.now() + LIVE_HEALTH_DOWN_TTL_MS,
+      apiReachable: false,
+      walletAllocatable: false,
+      checkoutReachable: false,
+      activeProviders: [],
+      reason: 'Bridge disabled or missing payout wallet',
+    }
+    liveHealthCache.set(provider, disabledEntry)
+    return evaluateLiveHealth(disabledEntry, requireWalletAllocation)
+  }
+
+  let pending = liveHealthInFlight.get(provider)
+  if (!pending) {
+    pending = (async (): Promise<CachedLiveHealthEntry> => {
+      try {
+        const apiBases = getApiBaseCandidates(provider, config.apiBaseUrl)
+        const healthCallback = `${config.webhookBaseUrl}/${provider}?health=1`
+
+        const [statusRes, walletRes, checkoutReachable] = await Promise.all([
+          raceJsonAcrossMirrors<{ providers?: UpstreamCardProviderItem[] }>(
+            apiBases,
+            (base) => [`${base}/control/provider-status`, `${base}/control/provider-status/`],
+            4500
+          ),
+          raceJsonAcrossMirrors<{ address_in?: string }>(
+            apiBases,
+            (base) => [
+              `${base}/control/wallet.php?address=${encodeURIComponent(config.payoutWallet)}&callback=${encodeURIComponent(healthCallback)}`,
+            ],
+            4500
+          ),
+          probeCheckoutOriginReachable(config.checkoutBaseUrl, 4500),
+        ])
+
+        const allProviders =
+          statusRes.ok && Array.isArray(statusRes.data?.providers) ? statusRes.data.providers : []
+        const activeProviders = allProviders.filter(
+          (p) => String(p.status || '').trim().toLowerCase() === 'active'
+        )
+        const apiReachable = statusRes.ok && activeProviders.length > 0
+        const walletAllocatable = walletRes.ok && Boolean(walletRes.data?.address_in)
+
+        if (statusRes.ok && allProviders.length > 0) {
+          upstreamProvidersCache.set(provider, {
+            expiresAt: Date.now() + 10 * 60 * 1000,
+            endpointTried: statusRes.endpoint,
+            providers: allProviders,
+          })
+        }
+
+        const reasons: string[] = []
+        if (!apiReachable) reasons.push(`status probe failed (${!statusRes.ok ? statusRes.lastError || 'unreachable' : 'no active providers'})`)
+        if (!walletAllocatable) reasons.push(`wallet probe failed (${!walletRes.ok ? walletRes.lastError || 'unreachable' : 'missing address_in'})`)
+        if (!checkoutReachable) reasons.push('checkout origin unreachable')
+
+        const allHealthy = apiReachable && walletAllocatable && checkoutReachable
+        const entry: CachedLiveHealthEntry = {
+          checkedAt: Date.now(),
+          expiresAt: Date.now() + (allHealthy ? LIVE_HEALTH_OK_TTL_MS : LIVE_HEALTH_DOWN_TTL_MS),
+          apiReachable,
+          walletAllocatable,
+          checkoutReachable,
+          activeProviders,
+          reason: reasons.length > 0 ? reasons.join('; ') : undefined,
+        }
+        liveHealthCache.set(provider, entry)
+        return entry
+      } finally {
+        liveHealthInFlight.delete(provider)
+      }
+    })()
+
+    liveHealthInFlight.set(provider, pending)
+  }
+
+  const settled = await pending
+  return evaluateLiveHealth(settled, requireWalletAllocation)
+}
+
+/**
+ * Checks whether an order amount satisfies a provider's documented minimum threshold
+ * using direct currency match or cached USD FX rates.
+ */
+export async function isAmountEligibleForMinLimit(
+  amount: number,
+  currency: string,
+  minAmount?: number,
+  minCurrency?: string
+): Promise<boolean> {
+  if (!minAmount || typeof minAmount !== 'number' || isNaN(minAmount) || minAmount <= 0 || amount <= 0) {
+    return true
+  }
+  const orderCur = (currency || 'USD').trim().toUpperCase() || 'USD'
+  const minCur = (minCurrency || 'USD').trim().toUpperCase() || 'USD'
+  if (orderCur === minCur) {
+    return amount >= minAmount * 0.98
+  }
+
+  const rates = await getUsdFxRates([]).catch(() => null)
+  if (!rates) return true
+
+  const orderRate = orderCur === 'USD' ? 1 : rates[orderCur]
+  const minRate = minCur === 'USD' ? 1 : rates[minCur]
+  if (!orderRate || orderRate <= 0 || !minRate || minRate <= 0) {
+    return true
+  }
+
+  const orderUsd = amount / orderRate
+  const minUsd = minAmount / minRate
+  return orderUsd >= minUsd * 0.98
 }
