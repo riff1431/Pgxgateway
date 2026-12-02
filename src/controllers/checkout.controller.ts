@@ -7,6 +7,11 @@ import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
+import {
+  createWalletBridgePayment,
+  isWalletBridgeProviderId,
+  WALLET_BRIDGE_PROVIDERS,
+} from '../services/walletBridge.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 
 export interface BridgeCheckoutParams {
@@ -183,7 +188,55 @@ export async function executeBridgeCheckoutForMerchant(
   let rawSessionId = ''
   let extraTxnMeta: Record<string, unknown> = {}
 
-  if (assignedBridgeKey === '1pay') {
+  if (isWalletBridgeProviderId(assignedBridgeKey)) {
+    const providerMeta = WALLET_BRIDGE_PROVIDERS[assignedBridgeKey]
+    if (effectiveMode === 'test') {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          success: false,
+          code: 'LIVE_MODE_REQUIRED',
+          message: `${providerMeta.displayName} is a live-only Card-to-Crypto gateway with no sandbox mode. Switch merchant to Live mode to process payments.`,
+        },
+      }
+    }
+
+    try {
+      console.log(
+        `[Checkout] Routing payment through ${providerMeta.displayName} (${assignedBridgeKey}) for merchant ${merchant.refId}`
+      )
+      const wbResult = await createWalletBridgePayment({
+        provider: assignedBridgeKey,
+        amount: numericAmount,
+        currency,
+        merchantRefId: merchant.refId,
+        orderId: `ORD-${cleanOrderNum}`,
+        customerEmail: params.customerEmail,
+      })
+      checkoutUrl = wbResult.checkoutUrl
+      rawSessionId = wbResult.sessionId
+      extraTxnMeta = {
+        processor: assignedBridgeKey,
+        walletBridgeProvider: assignedBridgeKey,
+        polygonAddressIn: wbResult.polygonAddressIn,
+        ipnToken: wbResult.ipnToken,
+        callbackSecret: wbResult.callbackSecret,
+        routingMode: wbResult.routingMode,
+        providerUsed: wbResult.providerUsed,
+      }
+    } catch (wbErr: any) {
+      console.error(`[Checkout] Failed to initiate ${providerMeta.displayName} payment: ${wbErr.message}`)
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          success: false,
+          message: `${providerMeta.displayName} processor error: ${wbErr.message}`,
+        },
+      }
+    }
+  } else if (assignedBridgeKey === '1pay') {
     try {
       console.log(
         `[Checkout] Routing payment through 1pay.cx Card-to-Crypto (${effectiveMode}) for merchant ${merchant.refId}`

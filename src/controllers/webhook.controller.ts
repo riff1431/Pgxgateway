@@ -13,6 +13,11 @@ import { constructWebhookEvent } from '../services/stripe.service.js'
 import { emitToAdmins, emitToMerchant, emitToReseller, WS_EVENTS } from '../services/socket.service.js'
 import { getOnePayDbConfig, getOnePayPayment, verifyOnePayWebhookSignature } from '../services/onepay.service.js'
 import { getNowPaymentsDbConfig, verifyNowPaymentsIpnSignature } from '../services/nowpayments.service.js'
+import {
+  isWalletBridgeProviderId,
+  verifyTimingSafeSecret,
+  verifyWalletBridgePaymentStatus,
+} from '../services/walletBridge.service.js'
 import { resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
@@ -572,6 +577,12 @@ function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: 
   if (bridgeProfile === '1pay') {
     return { cloakedSku: 'Card-to-Crypto Checkout', settlementChannel: 'onepay_card_to_crypto' }
   }
+  if (bridgeProfile === 'paygate') {
+    return { cloakedSku: 'Direct Card Checkout', settlementChannel: 'paygate_card_to_crypto' }
+  }
+  if (bridgeProfile === 'card2crypto') {
+    return { cloakedSku: 'Global Card Checkout', settlementChannel: 'card2crypto_card_to_crypto' }
+  }
   return { cloakedSku: 'pgxdigital Software License', settlementChannel: 'pgx_digital_ecom' }
 }
 
@@ -1118,6 +1129,123 @@ export async function handleOnePayWebhook(req: Request, res: Response): Promise<
 }
 
 /**
+ * Verified GET callback endpoint for PayGate.to/WithoutKYC (Bridge #4) and Card2Crypto (Bridge #5).
+ * Validates per-transaction timing-safe token, polygon receiving address match, and authoritative
+ * server-to-server payment-status verification before settling merchant balance.
+ */
+export async function handleWalletBridgeCallback(req: Request, res: Response): Promise<void> {
+  try {
+    const providerRaw = String(req.params.provider || '').trim().toLowerCase()
+    if (!isWalletBridgeProviderId(providerRaw)) {
+      res.status(400).json({ error: 'Unsupported wallet bridge provider.' })
+      return
+    }
+
+    const nonce = String(req.query.nonce || '').trim()
+    const token = String(req.query.token || '').trim()
+    const addressInQuery = String(req.query.address_in || '').trim()
+    const txidIn = String(req.query.txid_in || '').trim()
+    const txidOut = String(req.query.txid_out || '').trim()
+    const coin = String(req.query.coin || '').trim()
+    const valueCoinNum = Number(req.query.value_coin)
+    const valueForwardedNum = Number(req.query.value_forwarded_coin)
+
+    if (!nonce || !token) {
+      res.status(401).json({ error: 'Missing required callback session nonce or verification token.' })
+      return
+    }
+
+    const existingTxn = await Transaction.findOne({
+      stripeSessionId: nonce,
+      bridgeProfile: providerRaw,
+    }).sort({ createdAt: -1 })
+
+    if (!existingTxn) {
+      res.status(404).json({ error: 'Matching checkout session not found.' })
+      return
+    }
+
+    const expectedSecret = String(existingTxn.metadata?.callbackSecret || '')
+    if (!verifyTimingSafeSecret(expectedSecret, token)) {
+      console.warn(`[WalletBridge Callback:${providerRaw}] Rejected invalid token for session=${nonce}`)
+      res.status(401).json({ error: 'Invalid callback verification token.' })
+      return
+    }
+
+    const expectedPolygonAddress = String(existingTxn.metadata?.polygonAddressIn || '').trim()
+    if (
+      addressInQuery &&
+      expectedPolygonAddress &&
+      addressInQuery.toLowerCase() !== expectedPolygonAddress.toLowerCase()
+    ) {
+      console.warn(
+        `[WalletBridge Callback:${providerRaw}] Address mismatch for session=${nonce}: expected=${expectedPolygonAddress}, got=${addressInQuery}`
+      )
+      res.status(400).json({ error: 'Receiving address mismatch.' })
+      return
+    }
+
+    // Authoritative check against upstream payment-status endpoint using stored ipn_token
+    const ipnToken = String(existingTxn.metadata?.ipnToken || '').trim()
+    const statusCheck: Awaited<ReturnType<typeof verifyWalletBridgePaymentStatus>> = ipnToken
+      ? await verifyWalletBridgePaymentStatus(providerRaw, ipnToken)
+      : { reachable: false }
+
+    if (statusCheck.reachable && statusCheck.status && statusCheck.status !== 'paid') {
+      res.status(202).json({
+        received: true,
+        settled: false,
+        status: statusCheck.status,
+        message: 'Payment has not reached paid state on upstream ledger yet.',
+      })
+      return
+    }
+
+    // Require either authoritative paid verification OR strict address + positive on-chain payout proof if rate-limited
+    const hasVerifiedProof =
+      (statusCheck.reachable && statusCheck.status === 'paid') ||
+      (Boolean(expectedPolygonAddress) &&
+        addressInQuery.toLowerCase() === expectedPolygonAddress.toLowerCase() &&
+        !isNaN(valueCoinNum) &&
+        valueCoinNum > 0 &&
+        Boolean(txidOut || txidIn))
+
+    if (!hasVerifiedProof) {
+      res.status(400).json({ error: 'Unable to verify settlement proof for this callback.' })
+      return
+    }
+
+    const outcome = await settleGatewayTransaction({
+      stripeSessionId: nonce,
+      stripeEventId: txidOut || statusCheck.txidOut || txidIn || `wb_${nonce}`,
+      merchantRefId: existingTxn.merchantRefId,
+      resellerId: String(existingTxn.resellerId || 'admin_root'),
+      orderId: existingTxn.orderId || '',
+      grossAmount: existingTxn.grossAmount,
+      currency: existingTxn.currency || 'USD',
+      customerEmail: existingTxn.customerEmail,
+      detectedBridge: providerRaw,
+      metadata: {
+        processor: providerRaw,
+        walletBridgeProvider: providerRaw,
+        wbValueCoin: !isNaN(valueCoinNum) ? valueCoinNum : statusCheck.valueCoin,
+        wbValueForwardedCoin: !isNaN(valueForwardedNum) ? valueForwardedNum : undefined,
+        wbCoin: coin || statusCheck.coin,
+        wbTxidIn: txidIn || undefined,
+        wbTxidOut: txidOut || statusCheck.txidOut || undefined,
+        wbAddressIn: addressInQuery || expectedPolygonAddress || undefined,
+        wbVerifiedViaStatusApi: Boolean(statusCheck.reachable && statusCheck.status === 'paid'),
+      },
+    })
+
+    res.status(outcome.status).json(outcome.body)
+  } catch (err: any) {
+    console.error('[WalletBridge Callback] Unhandled error:', err)
+    res.status(500).json({ error: 'Internal callback handler error' })
+  }
+}
+
+/**
  * Webhook endpoint for NOWPayments Mass Payout IPN status callbacks.
  * Verifies x-nowpayments-sig (HMAC-SHA512 over recursively sorted JSON) using MongoDB SystemConfig.
  */
@@ -1523,6 +1651,55 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
   for (const txn of pendingTxns) {
     checked++
     if (!txn.stripeSessionId) continue
+
+    if (isWalletBridgeProviderId(txn.bridgeProfile || '')) {
+      const wbProvider = txn.bridgeProfile as 'paygate' | 'card2crypto'
+      try {
+        const ipnToken = String(txn.metadata?.ipnToken || '').trim()
+        const ageMs = Date.now() - new Date(txn.createdAt).getTime()
+        if (ipnToken) {
+          const check = await verifyWalletBridgePaymentStatus(wbProvider, ipnToken)
+          if (check.reachable && check.status === 'paid') {
+            await settleGatewayTransaction({
+              stripeSessionId: txn.stripeSessionId,
+              stripeEventId: check.txidOut || `wb_rec_${txn.stripeSessionId}`,
+              merchantRefId: txn.merchantRefId,
+              resellerId: String(txn.resellerId || 'admin_root'),
+              orderId: txn.orderId || '',
+              grossAmount: txn.grossAmount,
+              currency: txn.currency || 'USD',
+              customerEmail: txn.customerEmail,
+              detectedBridge: wbProvider,
+              metadata: {
+                processor: wbProvider,
+                reconciled: true,
+                wbValueCoin: check.valueCoin,
+                wbTxidOut: check.txidOut,
+                wbCoin: check.coin,
+              },
+            })
+            continue
+          }
+        }
+        if (ageMs > maxSessionAgeMs) {
+          const result = await markTransactionFailed({
+            stripeSessionId: txn.stripeSessionId,
+            merchantRefId: txn.merchantRefId,
+            resellerId: String(txn.resellerId || 'admin_root'),
+            orderId: txn.orderId,
+            grossAmount: txn.grossAmount,
+            currency: txn.currency,
+            bridgeProfile: wbProvider,
+            failureReason: `${wbProvider} checkout expired without settlement`,
+            declineCode: 'payment.expired',
+          })
+          if (result.updated) markedFailed++
+        }
+      } catch (err: any) {
+        console.warn(`[Reconcile Pending] Failed to check ${wbProvider} session ${txn.stripeSessionId}: ${err.message}`)
+      }
+      continue
+    }
 
     if (txn.bridgeProfile === '1pay') {
       try {

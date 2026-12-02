@@ -2208,7 +2208,7 @@ export async function updateMerchantBridge(req: AdminRequest, res: Response, nex
     if (assignedBridge !== undefined && !VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid bridge profile. Must be "marketplace", "leads", or "1pay".',
+        message: `Invalid bridge profile. Must be one of: ${VALID_BRIDGE_PROFILES.join(', ')}.`,
       })
     }
 
@@ -2242,8 +2242,8 @@ export async function updateMerchantBridge(req: AdminRequest, res: Response, nex
         })
       }
 
-      const enabledCount = [sanitized.marketplace?.enabled, sanitized.leads?.enabled, sanitized.onepay?.enabled].filter(
-        Boolean
+      const enabledCount = VALID_BRIDGE_PROFILES.filter(
+        (bridge) => Boolean(sanitized[bridgeToConfigKey(bridge)]?.enabled)
       ).length
 
       if (enabledCount === 0) {
@@ -2301,7 +2301,7 @@ export async function updateResellerDefaultBridge(req: AdminRequest, res: Respon
     if (!VALID_BRIDGE_PROFILES.includes(defaultBridge)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid bridge profile. Must be "marketplace", "leads", or "1pay".',
+        message: `Invalid bridge profile. Must be one of: ${VALID_BRIDGE_PROFILES.join(', ')}.`,
       })
     }
 

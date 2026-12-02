@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema, Types } from 'mongoose'
+import type { BridgeProfile } from './SystemConfig.js'
 
 export interface ITransaction extends Document {
   transactionId: string
@@ -35,7 +36,7 @@ export interface ITransaction extends Document {
   customerName?: string
   orderId?: string
   paymentRef?: string
-  bridgeProfile?: 'marketplace' | 'leads' | '1pay'
+  bridgeProfile?: BridgeProfile
   productName?: string
   cloakedProductName?: string
   metadata?: Record<string, unknown>
@@ -92,7 +93,7 @@ const TransactionSchema = new Schema<ITransaction>(
     },
     bridgeProfile: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay'],
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto'],
       default: 'marketplace',
       index: true,
     },

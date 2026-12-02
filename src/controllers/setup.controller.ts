@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express'
 import crypto from 'node:crypto'
-import { SystemConfig, ISystemConfig } from '../models/SystemConfig.js'
+import { SystemConfig, ISystemConfig, type IWalletBridgeConfig, type WalletBridgeProviderId } from '../models/SystemConfig.js'
 import { Merchant } from '../models/Merchant.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
@@ -9,6 +9,13 @@ import { Transaction } from '../models/Transaction.js'
 import { createStripeCheckoutSession, getStripeClient, getOrCreateStripeCustomer } from '../services/stripe.service.js'
 import { parseMonthlyFee } from '../services/subscription.service.js'
 import { emitToAdmins, emitToMerchant, WS_EVENTS } from '../services/socket.service.js'
+import {
+  WALLET_BRIDGE_PROVIDERS,
+  fetchWalletBridgeUpstreamProviders,
+  isValidEvmAddress,
+  isWalletBridgeProviderId,
+  normalizeBaseUrl,
+} from '../services/walletBridge.service.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
@@ -106,6 +113,84 @@ function serializeNowPaymentsSettings(np?: ISystemConfig['nowPayments']) {
   }
 }
 
+function serializeWalletBridgeSettings(
+  provider: WalletBridgeProviderId,
+  saved?: IWalletBridgeConfig
+) {
+  const meta = WALLET_BRIDGE_PROVIDERS[provider]
+  const payoutWallet = (saved?.payoutWallet || '').trim()
+  return {
+    enabled: Boolean(saved?.enabled),
+    isConfigured: isValidEvmAddress(payoutWallet),
+    payoutWallet,
+    apiBaseUrl: normalizeBaseUrl(saved?.apiBaseUrl, meta.defaultApiBaseUrl),
+    checkoutBaseUrl: normalizeBaseUrl(saved?.checkoutBaseUrl, meta.defaultCheckoutBaseUrl),
+    statusBaseUrl: normalizeBaseUrl(saved?.statusBaseUrl, meta.defaultStatusBaseUrl),
+    whiteLabelDomain: saved?.whiteLabelDomain || '',
+    routingMode: saved?.routingMode === 'provider' ? 'provider' : 'multi',
+    defaultProvider: saved?.defaultProvider || 'stripe',
+    webhookBaseUrl: normalizeBaseUrl(saved?.webhookBaseUrl, meta.defaultWebhookBaseUrl),
+  }
+}
+
+function applyWalletBridgeSettingsUpdate(
+  config: ISystemConfig,
+  provider: WalletBridgeProviderId,
+  incoming: Record<string, unknown>
+): string | null {
+  const meta = WALLET_BRIDGE_PROVIDERS[provider]
+  const current = serializeWalletBridgeSettings(provider, config[provider])
+  const next: IWalletBridgeConfig = {
+    enabled: current.enabled,
+    isConfigured: current.isConfigured,
+    payoutWallet: current.payoutWallet,
+    apiBaseUrl: current.apiBaseUrl,
+    checkoutBaseUrl: current.checkoutBaseUrl,
+    statusBaseUrl: current.statusBaseUrl,
+    whiteLabelDomain: current.whiteLabelDomain,
+    routingMode: current.routingMode === 'provider' ? 'provider' : 'multi',
+    defaultProvider: current.defaultProvider,
+    webhookBaseUrl: current.webhookBaseUrl,
+  }
+
+  if (typeof incoming.payoutWallet === 'string') {
+    const wallet = incoming.payoutWallet.trim()
+    if (wallet && !isValidEvmAddress(wallet)) {
+      return `${meta.displayName} payout wallet must be a valid Polygon EVM address (0x followed by 40 hex characters).`
+    }
+    next.payoutWallet = wallet
+  }
+  if (typeof incoming.apiBaseUrl === 'string' && incoming.apiBaseUrl.trim()) {
+    next.apiBaseUrl = normalizeBaseUrl(incoming.apiBaseUrl, meta.defaultApiBaseUrl)
+  }
+  if (typeof incoming.checkoutBaseUrl === 'string' && incoming.checkoutBaseUrl.trim()) {
+    next.checkoutBaseUrl = normalizeBaseUrl(incoming.checkoutBaseUrl, meta.defaultCheckoutBaseUrl)
+  }
+  if (typeof incoming.statusBaseUrl === 'string' && incoming.statusBaseUrl.trim()) {
+    next.statusBaseUrl = normalizeBaseUrl(incoming.statusBaseUrl, meta.defaultStatusBaseUrl)
+  }
+  if (typeof incoming.whiteLabelDomain === 'string') {
+    next.whiteLabelDomain = incoming.whiteLabelDomain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  }
+  if (incoming.routingMode === 'provider' || incoming.routingMode === 'multi') {
+    next.routingMode = incoming.routingMode
+  }
+  if (typeof incoming.defaultProvider === 'string' && incoming.defaultProvider.trim()) {
+    next.defaultProvider = incoming.defaultProvider.trim().toLowerCase().slice(0, 40)
+  }
+  if (typeof incoming.webhookBaseUrl === 'string' && incoming.webhookBaseUrl.trim()) {
+    next.webhookBaseUrl = normalizeBaseUrl(incoming.webhookBaseUrl, meta.defaultWebhookBaseUrl)
+  }
+  if (typeof incoming.enabled === 'boolean') {
+    next.enabled = incoming.enabled
+  }
+
+  next.isConfigured = isValidEvmAddress(next.payoutWallet)
+  config[provider] = next
+  config.markModified(provider)
+  return null
+}
+
 export async function getPlatformSettings(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const config = await getOrCreateSystemConfig()
@@ -135,6 +220,8 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
           mode: config.stripe?.mode || 'test',
         },
         onePay: serializeOnePaySettings(config.onePay),
+        paygate: serializeWalletBridgeSettings('paygate', config.paygate),
+        card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
           btcAddress: config.cryptoWallets?.btcAddress || '3DyMA7VZavn4iA4m4scrjMHJyaEn1XRmaz',
@@ -352,6 +439,19 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       )
     }
 
+    for (const provider of ['paygate', 'card2crypto'] as const) {
+      if (req.body[provider] && typeof req.body[provider] === 'object') {
+        const validationErr = applyWalletBridgeSettingsUpdate(
+          config,
+          provider,
+          req.body[provider] as Record<string, unknown>
+        )
+        if (validationErr) {
+          return res.status(400).json({ success: false, message: validationErr })
+        }
+      }
+    }
+
     await config.save()
 
     return res.status(200).json({
@@ -370,6 +470,8 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
           mode: config.stripe?.mode || 'test',
         },
         onePay: serializeOnePaySettings(config.onePay),
+        paygate: serializeWalletBridgeSettings('paygate', config.paygate),
+        card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
     })
@@ -416,6 +518,33 @@ export async function testStripeConnection(req: AdminRequest, res: Response, _ne
     return res.status(400).json({
       success: false,
       message: error?.message || 'Failed to authenticate with Stripe. Please check your Secret Key.',
+    })
+  }
+}
+
+// ----------------------------------------------------
+// 1.2 SUPER ADMIN: Inspect Live Wallet-Bridge Providers (#4 & #5)
+// ----------------------------------------------------
+export async function testWalletBridgeConnection(req: AdminRequest, res: Response, _next: NextFunction) {
+  try {
+    const providerRaw = String(req.params.provider || '').trim().toLowerCase()
+    if (!isWalletBridgeProviderId(providerRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid provider. Expected "paygate" or "card2crypto".',
+      })
+    }
+
+    const result = await fetchWalletBridgeUpstreamProviders(providerRaw)
+    return res.status(200).json({
+      success: true,
+      provider: providerRaw,
+      ...result,
+    })
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to inspect upstream providers.',
     })
   }
 }

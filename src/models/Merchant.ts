@@ -16,6 +16,8 @@ export interface IMerchantGatewayConfigs {
   marketplace?: IMerchantGatewayRule
   leads?: IMerchantGatewayRule
   onepay?: IMerchantGatewayRule
+  paygate?: IMerchantGatewayRule
+  card2crypto?: IMerchantGatewayRule
 }
 
 export interface IMerchant extends Document {
@@ -100,7 +102,7 @@ export interface IMerchant extends Document {
   refId?: string
   resellerId?: string
   role?: 'sub_merchant' | 'reseller' | 'super_admin'
-  assignedBridge?: 'marketplace' | 'leads' | '1pay'
+  assignedBridge?: 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto'
   gatewayConfigs?: IMerchantGatewayConfigs
   apiKey?: string
   webhookUrl?: string
@@ -250,6 +252,16 @@ export interface IMerchant extends Document {
   comparePassword(candidatePassword: string): Promise<boolean>
 }
 
+const gatewayRuleSchemaDefinition = {
+  enabled: { type: Boolean },
+  label: { type: String, trim: true },
+  feeRate: { type: Number, min: 0, max: 100 },
+  fixedFeeCents: { type: Number, min: 0, max: 10000 },
+  holdDays: { type: Number, min: 0, max: 365 },
+  reserveRate: { type: Number, min: 0, max: 100 },
+  reserveDays: { type: Number, min: 0, max: 365 },
+}
+
 const MerchantSchema = new Schema<IMerchant>(
   {
     // Step 1
@@ -361,38 +373,16 @@ const MerchantSchema = new Schema<IMerchant>(
     },
     assignedBridge: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay'],
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto'],
       default: 'marketplace',
       index: true,
     },
     gatewayConfigs: {
-      marketplace: {
-        enabled: { type: Boolean },
-        label: { type: String, trim: true },
-        feeRate: { type: Number, min: 0, max: 100 },
-        fixedFeeCents: { type: Number, min: 0, max: 10000 },
-        holdDays: { type: Number, min: 0, max: 365 },
-        reserveRate: { type: Number, min: 0, max: 100 },
-        reserveDays: { type: Number, min: 0, max: 365 },
-      },
-      leads: {
-        enabled: { type: Boolean },
-        label: { type: String, trim: true },
-        feeRate: { type: Number, min: 0, max: 100 },
-        fixedFeeCents: { type: Number, min: 0, max: 10000 },
-        holdDays: { type: Number, min: 0, max: 365 },
-        reserveRate: { type: Number, min: 0, max: 100 },
-        reserveDays: { type: Number, min: 0, max: 365 },
-      },
-      onepay: {
-        enabled: { type: Boolean },
-        label: { type: String, trim: true },
-        feeRate: { type: Number, min: 0, max: 100 },
-        fixedFeeCents: { type: Number, min: 0, max: 10000 },
-        holdDays: { type: Number, min: 0, max: 365 },
-        reserveRate: { type: Number, min: 0, max: 100 },
-        reserveDays: { type: Number, min: 0, max: 365 },
-      },
+      marketplace: gatewayRuleSchemaDefinition,
+      leads: gatewayRuleSchemaDefinition,
+      onepay: gatewayRuleSchemaDefinition,
+      paygate: gatewayRuleSchemaDefinition,
+      card2crypto: gatewayRuleSchemaDefinition,
     },
     apiKey: {
       type: String,

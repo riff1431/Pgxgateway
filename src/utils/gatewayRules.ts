@@ -2,7 +2,7 @@ import type { IMerchant, IMerchantGatewayConfigs, IMerchantGatewayRule } from '.
 import type { IResellerConfig } from '../models/ResellerConfig.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 
-export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay'
+export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto'
 
 export interface PublicGatewayOption {
   id: BridgeProfile
@@ -33,6 +33,14 @@ const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; descr
     label: 'Card & Crypto Express',
     description: 'Pay by Card or Crypto (BTC, USDC, USDT)',
   },
+  paygate: {
+    label: 'Direct Card & Wallet Checkout',
+    description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
+  },
+  card2crypto: {
+    label: 'Global Card Checkout',
+    description: 'Worldwide Card, Apple Pay, Google Pay & Local Rails',
+  },
 }
 
 export function bridgeToConfigKey(bridge: BridgeProfile): GatewayConfigKey {
@@ -56,11 +64,7 @@ export function getMerchantGatewayRule(
  */
 function hasExplicitGatewayConfig(configs?: IMerchantGatewayConfigs): boolean {
   if (!configs) return false
-  return Boolean(
-    configs.marketplace?.enabled ||
-      configs.leads?.enabled ||
-      configs.onepay?.enabled
-  )
+  return VALID_BRIDGE_PROFILES.some((bridge) => Boolean(configs[bridgeToConfigKey(bridge)]?.enabled))
 }
 
 /**
@@ -233,7 +237,7 @@ export function resolveGatewaySettlementTerms(
 export function sanitizeGatewayConfigs(raw: unknown): IMerchantGatewayConfigs | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const src = raw as Record<string, unknown>
-  const keys: GatewayConfigKey[] = ['marketplace', 'leads', 'onepay']
+  const keys: GatewayConfigKey[] = ['marketplace', 'leads', 'onepay', 'paygate', 'card2crypto']
   const out: IMerchantGatewayConfigs = {}
 
   for (const key of keys) {

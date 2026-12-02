@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose'
+import type { BridgeProfile } from './SystemConfig.js'
 
 export interface IResellerConfig extends Document {
   resellerId: string
@@ -25,7 +26,7 @@ export interface IResellerConfig extends Document {
   totalPlatformFeesEarned: number
   totalResellerProfit: number
   payoutTerms?: string
-  defaultBridge?: 'marketplace' | 'leads' | '1pay'
+  defaultBridge?: BridgeProfile
   createdBy?: string
   createdAt: Date
   updatedAt: Date
@@ -92,7 +93,11 @@ const ResellerConfigSchema = new Schema<IResellerConfig>(
     totalPlatformFeesEarned: { type: Number, default: 0 },
     totalResellerProfit: { type: Number, default: 0 },
     payoutTerms: { type: String, default: 'Weekly Wire / Crypto Transfer' },
-    defaultBridge: { type: String, enum: ['marketplace', 'leads', '1pay'], default: 'marketplace' },
+    defaultBridge: {
+      type: String,
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto'],
+      default: 'marketplace',
+    },
     createdBy: { type: String, default: 'super_admin' },
   },
   {

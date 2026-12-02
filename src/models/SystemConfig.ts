@@ -1,8 +1,29 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto'
 
-export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = ['marketplace', 'leads', '1pay'] as const
+export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
+
+export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
+  'marketplace',
+  'leads',
+  '1pay',
+  'paygate',
+  'card2crypto',
+] as const
+
+export interface IWalletBridgeConfig {
+  enabled: boolean
+  isConfigured: boolean
+  payoutWallet: string
+  apiBaseUrl: string
+  checkoutBaseUrl: string
+  statusBaseUrl: string
+  whiteLabelDomain: string
+  routingMode: 'multi' | 'provider'
+  defaultProvider: string
+  webhookBaseUrl: string
+}
 
 export interface ISystemConfig extends Document {
   siteName: string
@@ -33,6 +54,8 @@ export interface ISystemConfig extends Document {
     customCheckoutApiBase: string
     customCheckoutFrontendBase: string
   }
+  paygate?: IWalletBridgeConfig
+  card2crypto?: IWalletBridgeConfig
   nowPayments?: {
     apiKey: string
     publicKey: string
@@ -61,6 +84,29 @@ export interface ISystemConfig extends Document {
   affiliateCommissionRate: number
   updatedAt: Date
   createdAt: Date
+}
+
+function createWalletBridgeSchemaFields(defaults: {
+  apiBaseUrl: string
+  checkoutBaseUrl: string
+  statusBaseUrl: string
+}) {
+  return {
+    enabled: { type: Boolean, default: false },
+    isConfigured: { type: Boolean, default: false },
+    payoutWallet: { type: String, default: '', trim: true },
+    apiBaseUrl: { type: String, default: defaults.apiBaseUrl, trim: true },
+    checkoutBaseUrl: { type: String, default: defaults.checkoutBaseUrl, trim: true },
+    statusBaseUrl: { type: String, default: defaults.statusBaseUrl, trim: true },
+    whiteLabelDomain: { type: String, default: '', trim: true },
+    routingMode: { type: String, enum: ['multi', 'provider'], default: 'multi' },
+    defaultProvider: { type: String, default: 'stripe', trim: true },
+    webhookBaseUrl: {
+      type: String,
+      default: 'https://api.pgxgateway.com/api/v1/webhooks/wallet-bridge',
+      trim: true,
+    },
+  }
 }
 
 const SystemConfigSchema = new Schema<ISystemConfig>(
@@ -122,6 +168,16 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       customCheckoutApiBase: { type: String, default: 'https://pay.pgxgateway.com/api', trim: true },
       customCheckoutFrontendBase: { type: String, default: 'https://pgxgateway.com', trim: true },
     },
+    paygate: createWalletBridgeSchemaFields({
+      apiBaseUrl: 'https://api.withoutkyc.to',
+      checkoutBaseUrl: 'https://checkout.withoutkyc.to',
+      statusBaseUrl: 'https://api.withoutkyc.to',
+    }),
+    card2crypto: createWalletBridgeSchemaFields({
+      apiBaseUrl: 'https://api.card2crypto.org',
+      checkoutBaseUrl: 'https://pay.card2crypto.org',
+      statusBaseUrl: 'https://api.card2crypto.org',
+    }),
     nowPayments: {
       apiKey: { type: String, default: '', trim: true },
       publicKey: { type: String, default: '', trim: true },

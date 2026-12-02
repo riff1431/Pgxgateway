@@ -3,6 +3,7 @@ import {
   handleStripeWebhook,
   handleGatewaySettlementWebhook,
   handleOnePayWebhook,
+  handleWalletBridgeCallback,
   handleNowPaymentsWebhook,
 } from '../controllers/webhook.controller.js'
 
@@ -13,6 +14,9 @@ router.post('/gateway-settle', json(), handleGatewaySettlementWebhook)
 
 // Hosted Card-to-Crypto webhook from 1pay.cx (raw body verified via SystemConfig secrets)
 router.post('/1pay', raw({ type: 'application/json' }), handleOnePayWebhook)
+
+// Verified GET settlement callback from Gateway #4 (PayGate.to/WithoutKYC) & Gateway #5 (Card2Crypto)
+router.get('/wallet-bridge/:provider', handleWalletBridgeCallback)
 
 // Automated Crypto Payout IPN webhook from NOWPayments (HMAC-SHA512 verified via SystemConfig ipnSecret)
 router.post('/nowpayments', json(), handleNowPaymentsWebhook)
