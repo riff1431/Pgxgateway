@@ -356,12 +356,12 @@ export async function allocateWalletBridgeAddress(params: {
   const { meta, config } = await getWalletBridgeDbConfig(params.provider)
 
   if (!config.enabled) {
-    throw new Error(`${meta.displayName} gateway is disabled in Platform Settings.`)
+    console.error(`[WalletBridge:${params.provider}] Gateway disabled in Platform Settings.`)
+    throw new Error('This payment option is currently unavailable.')
   }
   if (!isValidEvmAddress(config.payoutWallet)) {
-    throw new Error(
-      `${meta.displayName} payout wallet (USDC Polygon 0x...) is missing or invalid in Platform Settings.`
-    )
+    console.error(`[WalletBridge:${params.provider}] Invalid or missing payout wallet in Platform Settings.`)
+    throw new Error('This payment option is temporarily unavailable.')
   }
 
   const nonce = `wb_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`
@@ -391,15 +391,19 @@ export async function allocateWalletBridgeAddress(params: {
   )
 
   if (!walletResult.ok) {
+    console.error(
+      `[WalletBridge:${params.provider}] Wallet allocation failed across mirrors (${walletResult.lastStatus || 'network'}): ${String(walletResult.lastError || '').slice(0, 300)}`
+    )
     throw new Error(
-      `${meta.displayName} wallet allocation failed (${walletResult.lastStatus || 'network'}): ${walletResult.lastError || 'Upstream unavailable'}`
+      'This payment option is temporarily busy due to upstream maintenance. Please choose another Express option or Pay with Crypto.'
     )
   }
 
   const walletData = walletResult.data
 
   if (!walletData?.address_in) {
-    throw new Error(`${meta.displayName} returned an invalid response without address_in.`)
+    console.error(`[WalletBridge:${params.provider}] Invalid upstream response without address_in.`)
+    throw new Error('This payment option is temporarily unavailable. Please choose another option.')
   }
 
   return {

@@ -848,7 +848,14 @@ export async function resolveUltimateCheckoutRail(req: Request, res: Response, n
       if (err?.message === 'ALREADY_PAID') {
         return res.status(409).json({ success: false, message: 'This payment has already been completed.' })
       }
-      return res.status(400).json({ success: false, message: err?.message || 'Unable to launch card rail.' })
+      const rawMsg = String(err?.message || '')
+      console.error('[Ultimate Resolve Error]:', rawMsg)
+      const isUnsafeUpstreamLeak = /<!doctype|<html|paygate|withoutkyc|card2crypto|1pay/i.test(rawMsg)
+      const safeMsg =
+        rawMsg && !isUnsafeUpstreamLeak
+          ? rawMsg
+          : 'This payment option is temporarily unavailable. Please choose another option or pay with Crypto.'
+      return res.status(400).json({ success: false, message: safeMsg })
     }
   } catch (error) {
     next(error)
