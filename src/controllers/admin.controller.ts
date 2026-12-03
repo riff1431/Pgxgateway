@@ -13,6 +13,7 @@ import { Invoice } from '../models/Invoice.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
+import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 import { triggerManualSubscriptionCycle } from '../services/cron.service.js'
 import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
 import {
@@ -165,7 +166,7 @@ export async function adminLogin(req: Request, res: Response, next: NextFunction
 // Get Applications List with Filtering & Search
 export async function getApplications(req: AdminRequest, res: Response, next: NextFunction) {
   try {
-    const { status, search, page = '1', limit = '20' } = req.query
+    const { status, search, unreadOnly, page = '1', limit = '20' } = req.query
 
     const andConditions: Record<string, unknown>[] = []
 
@@ -194,6 +195,10 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
       andConditions.push({ applicationStatus: status })
     }
 
+    if (String(unreadOnly).toLowerCase() === 'true') {
+      andConditions.push({ hasUnreadAdminMessage: true })
+    }
+
     if (search && typeof search === 'string') {
       const regex = new RegExp(search.trim(), 'i')
       andConditions.push({
@@ -213,7 +218,11 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
     const limitNum = isFetchAll ? 0 : Math.max(1, parseInt(limit as string, 10) || 20)
     const skip = isFetchAll ? 0 : (pageNum - 1) * limitNum
 
-    const findQuery = Merchant.find(query).sort({ createdAt: -1 })
+    const findQuery = Merchant.find(query).sort({
+      hasUnreadAdminMessage: -1,
+      deskSortAt: -1,
+      createdAt: -1,
+    })
     if (!isFetchAll) {
       findQuery.skip(skip).limit(limitNum)
     }
@@ -1210,6 +1219,8 @@ export async function getMerchantMessages(req: Request, res: Response, next: Nex
         { $set: { deliveredAt: seenNow } }
       ),
     ])
+
+    await syncMerchantMessageActivity(String(id))
 
     if ((seenRes.modifiedCount ?? 0) > 0) {
       emitToMerchant(String(id), WS_EVENTS.MESSAGE_READ, {

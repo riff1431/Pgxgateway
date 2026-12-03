@@ -20,6 +20,7 @@ import {
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
+import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 
 async function getOrCreateSystemConfig(): Promise<ISystemConfig> {
   let config = await SystemConfig.findOne()
@@ -976,8 +977,14 @@ export async function sendSetupMessage(req: Request, res: Response, next: NextFu
         type: 'system',
       })
     } else {
-      // If merchant sent message, notify super admin
-      emitToAdmins('setup_message_received', { merchantId, message: newMsg })
+      // If merchant sent message, bump merchant activity to top and notify admins
+      const adminActivity = await syncMerchantMessageActivity(merchantId, { bumpMessageAt: now })
+      emitToAdmins('setup_message_received', {
+        merchantId,
+        message: newMsg,
+        adminUnreadCount: adminActivity.adminUnreadCount,
+        lastMerchantMessageAt: now.toISOString(),
+      })
     }
 
     return res.status(201).json({
@@ -1011,8 +1018,8 @@ export async function getAdminIntegrations(req: AdminRequest, res: Response, nex
     }
 
     const merchants = await Merchant.find(filter)
-      .select('fullName businessEmail phone website websiteDomain gitRepoUrl setupStatus setupFeeAmount setupPaidAt gitCollabStatus envConfig resellerId hostingProvider techStack companyDescription preferredDomain altDomain integrationNotes createdAt')
-      .sort({ updatedAt: -1 })
+      .select('fullName businessEmail phone website websiteDomain gitRepoUrl setupStatus setupFeeAmount setupPaidAt gitCollabStatus envConfig resellerId hostingProvider techStack companyDescription preferredDomain altDomain integrationNotes lastMerchantMessageAt deskSortAt adminUnreadCount hasUnreadAdminMessage createdAt')
+      .sort({ hasUnreadAdminMessage: -1, deskSortAt: -1, updatedAt: -1 })
       .lean()
 
     // Count statistics matching PRD Section 06

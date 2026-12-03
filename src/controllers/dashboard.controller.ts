@@ -2,6 +2,7 @@ import { Response, NextFunction } from 'express'
 import { Notification } from '../models/Notification.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
+import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 
 // Get all notifications/messages for the logged in merchant with search and label filters
 export async function getMessages(req: AuthRequest, res: Response, next: NextFunction) {
@@ -116,21 +117,27 @@ export async function sendMessage(req: AuthRequest, res: Response, next: NextFun
       },
     })
 
-    const unreadCount = await Notification.countDocuments({
-      merchantId: merchant._id,
-      isRead: false,
-    })
+    const [unreadCount, adminActivity] = await Promise.all([
+      Notification.countDocuments({
+        merchantId: merchant._id,
+        isRead: false,
+      }),
+      syncMerchantMessageActivity(merchant._id, { bumpMessageAt: sentNow }),
+    ])
 
     // Broadcast to Admin Desk
     emitToAdmins(WS_EVENTS.NEW_MESSAGE, {
       message,
+      merchantId: String(merchant._id),
+      adminUnreadCount: adminActivity.adminUnreadCount,
+      lastMerchantMessageAt: sentNow.toISOString(),
       merchant: {
         id: merchant._id,
         fullName: merchant.fullName,
         legalName: merchant.legalName,
         email: merchant.businessEmail,
       },
-      unreadCount,
+      unreadCount: adminActivity.adminUnreadCount,
     })
 
     // Also emit to the merchant room for immediate local synchronization

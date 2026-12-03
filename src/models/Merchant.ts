@@ -247,6 +247,11 @@ export interface IMerchant extends Document {
   resetPasswordToken?: string
   resetPasswordExpires?: Date
 
+  lastMerchantMessageAt?: Date | null
+  deskSortAt?: Date
+  adminUnreadCount?: number
+  hasUnreadAdminMessage?: boolean
+
   createdAt: Date
   updatedAt: Date
 
@@ -584,11 +589,19 @@ const MerchantSchema = new Schema<IMerchant>(
         depositedAt: { type: Date, default: Date.now },
       },
     ],
+
+    lastMerchantMessageAt: { type: Date, default: null },
+    deskSortAt: { type: Date, default: Date.now },
+    adminUnreadCount: { type: Number, default: 0 },
+    hasUnreadAdminMessage: { type: Boolean, default: false },
   },
   {
     timestamps: true,
   }
 )
+
+MerchantSchema.index({ hasUnreadAdminMessage: -1, deskSortAt: -1, createdAt: -1 })
+MerchantSchema.index({ resellerId: 1, hasUnreadAdminMessage: -1, deskSortAt: -1, createdAt: -1 })
 
 /**
  * Generates standardized merchant reference IDs:
@@ -639,6 +652,11 @@ MerchantSchema.pre('save', async function (next) {
       const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase()
       this.refId = `PGX-PX-${randomHex}`
     }
+  }
+
+  // Ensure deskSortAt defaults cleanly on new merchants
+  if (!this.deskSortAt) {
+    this.deskSortAt = this.createdAt || new Date()
   }
 
   // Generate API key if absent
