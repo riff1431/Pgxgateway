@@ -163,6 +163,25 @@ export async function adminLogin(req: Request, res: Response, next: NextFunction
   }
 }
 
+const MERCHANT_STATUS_FILTERS: Record<string, Record<string, unknown>> = {
+  without_live: { $nor: [{ accountMode: 'live', applicationStatus: { $ne: 'rejected' } }] },
+  live: { accountMode: 'live', applicationStatus: { $ne: 'rejected' } },
+  under_review: { applicationStatus: 'under_review', accountMode: { $ne: 'live' } },
+  approved: { applicationStatus: 'approved', accountMode: { $ne: 'live' } },
+  draft: { applicationStatus: 'draft', accountMode: { $ne: 'live' } },
+  rejected: { applicationStatus: 'rejected' },
+}
+
+function combineConditions(
+  baseConditions: Record<string, unknown>[],
+  extra?: Record<string, unknown>
+): Record<string, unknown> {
+  const all = extra ? [...baseConditions, extra] : [...baseConditions]
+  if (all.length === 0) return {}
+  if (all.length === 1) return all[0]
+  return { $and: all }
+}
+
 // Get Applications List with Filtering & Search
 export async function getApplications(req: AdminRequest, res: Response, next: NextFunction) {
   try {
@@ -192,7 +211,8 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
     }
 
     if (status && status !== 'all') {
-      andConditions.push({ applicationStatus: status })
+      const cleanStatus = String(status).trim().toLowerCase()
+      andConditions.push(MERCHANT_STATUS_FILTERS[cleanStatus] || { applicationStatus: status })
     }
 
     if (String(unreadOnly).toLowerCase() === 'true') {
@@ -1009,20 +1029,37 @@ export async function getAdminStats(req: AdminRequest, res: Response, next: Next
 
     const scope = andConditions.length > 0 ? { $and: andConditions } : {}
 
-    const [total, pending, approved, rejected] = await Promise.all([
+    const [
+      total,
+      withoutLive,
+      pending,
+      approved,
+      live,
+      draft,
+      rejected,
+      unreadMerchants,
+    ] = await Promise.all([
       Merchant.countDocuments(scope),
-      Merchant.countDocuments({ ...scope, applicationStatus: 'under_review' }),
-      Merchant.countDocuments({ ...scope, applicationStatus: 'approved' }),
-      Merchant.countDocuments({ ...scope, applicationStatus: 'rejected' }),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.without_live)),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.under_review)),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.approved)),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.live)),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.draft)),
+      Merchant.countDocuments(combineConditions(andConditions, MERCHANT_STATUS_FILTERS.rejected)),
+      Merchant.countDocuments(combineConditions(andConditions, { hasUnreadAdminMessage: true })),
     ])
 
     res.status(200).json({
       success: true,
       data: {
         totalMerchants: total,
+        withoutLive,
         pendingReview: pending,
         approved,
+        live,
+        draft,
         rejected,
+        unreadMerchants,
       },
     })
   } catch (error) {
