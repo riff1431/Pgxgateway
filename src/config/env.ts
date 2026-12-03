@@ -61,7 +61,7 @@ export const config = {
     },
     zenvora: {
       id: 'zenvora' as const,
-      name: 'Zendora Digital (Stripe #3 - B2B Leads)',
+      name: 'Zenvora Digital (Stripe #3 - B2B Leads)',
       domain: 'zenvoradigital.shop',
       url: process.env.ECOM_BRIDGE_7_URL || process.env.ECOM_BRIDGE_ZENVORA_URL || 'https://zenvoradigital.shop',
       secret: process.env.GATEWAY_BRIDGE_7_SECRET || process.env.GATEWAY_BRIDGE_ZENVORA_SECRET || '',

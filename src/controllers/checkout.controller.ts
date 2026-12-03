@@ -332,7 +332,7 @@ export async function executeBridgeCheckoutForMerchant(
       id: assignedBridgeKey,
       name:
         assignedBridgeKey === 'zenvora'
-          ? 'Zendora Digital'
+          ? 'Zenvora Digital'
           : assignedBridgeKey === 'leads'
             ? 'PGX Leads'
             : 'PGX MarketPlace',
