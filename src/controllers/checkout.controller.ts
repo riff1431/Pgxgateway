@@ -325,10 +325,23 @@ export async function executeBridgeCheckoutForMerchant(
       }
     }
   } else {
-    const activeBridge = config.bridges?.[assignedBridgeKey] || {
+    const ecomBridges = config.bridges as Partial<
+      Record<BridgeProfile, { id: BridgeProfile; name: string; domain: string; url: string; secret: string; enabled: boolean }>
+    >
+    const activeBridge = ecomBridges?.[assignedBridgeKey] || {
       id: assignedBridgeKey,
-      name: assignedBridgeKey === 'leads' ? 'PGX Leads' : 'PGX MarketPlace',
-      domain: assignedBridgeKey === 'leads' ? 'pgxleads.shop' : 'pgxmarketplace.shop',
+      name:
+        assignedBridgeKey === 'zenvora'
+          ? 'Zendora Digital'
+          : assignedBridgeKey === 'leads'
+            ? 'PGX Leads'
+            : 'PGX MarketPlace',
+      domain:
+        assignedBridgeKey === 'zenvora'
+          ? 'zenvoradigital.shop'
+          : assignedBridgeKey === 'leads'
+            ? 'pgxleads.shop'
+            : 'pgxmarketplace.shop',
       url: config.ecomBridge.url,
       secret: config.ecomBridge.secret,
       enabled: config.ecomBridge.enabled,

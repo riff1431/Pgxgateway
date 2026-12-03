@@ -483,6 +483,7 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
   const allowedSecrets = [
     config.bridges?.marketplace?.secret?.trim(),
     config.bridges?.leads?.secret?.trim(),
+    config.bridges?.zenvora?.secret?.trim(),
     config.ecomBridge?.secret?.trim(),
   ].filter(Boolean) as string[]
 
@@ -491,16 +492,22 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
     return
   }
 
-  // Detect bridgeProfile
+  // Detect bridgeProfile (prefer unique secret match; fall back to explicit body bridgeProfile when secrets overlap)
+  const secretMatchedBridges = (['zenvora', 'leads', 'marketplace'] as const).filter(
+    (b) => config.bridges?.[b]?.secret?.trim() && incomingSecret === config.bridges[b].secret.trim()
+  )
   let detectedBridge: BridgeProfile = 'marketplace'
-  if (config.bridges?.leads?.secret && incomingSecret === config.bridges.leads.secret.trim()) {
-    detectedBridge = 'leads'
+  if (secretMatchedBridges.length === 1) {
+    detectedBridge = secretMatchedBridges[0]
   } else if (
+    req.body.bridgeProfile === 'zenvora' ||
     req.body.bridgeProfile === 'leads' ||
     req.body.bridgeProfile === 'marketplace' ||
     req.body.bridgeProfile === '1pay'
   ) {
     detectedBridge = req.body.bridgeProfile
+  } else if (secretMatchedBridges.length > 0) {
+    detectedBridge = secretMatchedBridges[0]
   }
 
   const {
@@ -571,6 +578,9 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
 }
 
 function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: string; settlementChannel: string } {
+  if (bridgeProfile === 'zenvora') {
+    return { cloakedSku: 'B2B Intelligence Package', settlementChannel: 'zenvora_digital_ecom' }
+  }
   if (bridgeProfile === 'leads') {
     return { cloakedSku: 'B2B Leads Package', settlementChannel: 'pgx_leads_ecom' }
   }
@@ -1876,7 +1886,12 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
       continue
     }
 
-    const bridgeKey = txn.bridgeProfile === 'leads' ? 'leads' : 'marketplace'
+    const bridgeKey =
+      txn.bridgeProfile === 'zenvora'
+        ? 'zenvora'
+        : txn.bridgeProfile === 'leads'
+          ? 'leads'
+          : 'marketplace'
     const bridgeCfg = config.bridges?.[bridgeKey] || config.ecomBridge
     const bridgeUrl = bridgeCfg?.url?.replace(/\/+$/, '')
     const bridgeSecret = bridgeCfg?.secret?.trim()
@@ -1884,8 +1899,15 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
     if (!bridgeUrl || !bridgeSecret) continue
 
     try {
-      const baseBridgeUrl = bridgeUrl.endsWith('/initiate') ? bridgeUrl.replace(/\/initiate$/, '') : bridgeUrl
-      const resp = await fetch(`${baseBridgeUrl}/session-status/${encodeURIComponent(txn.stripeSessionId)}`, {
+      const cleanBase = bridgeUrl
+        .replace(/\/api\/gateway-bridge\/initiate$/i, '')
+        .replace(/\/initiate$/i, '')
+        .replace(/\/+$/, '')
+      const statusUrl =
+        bridgeKey === 'leads' || bridgeKey === 'zenvora'
+          ? `${cleanBase.replace(/\/api\/gateway-bridge$/i, '')}/api/gateway-bridge/session-status/${encodeURIComponent(txn.stripeSessionId)}`
+          : `${cleanBase}/session-status/${encodeURIComponent(txn.stripeSessionId)}`
+      const resp = await fetch(statusUrl, {
         method: 'GET',
         headers: {
           'x-gateway-bridge-secret': bridgeSecret,

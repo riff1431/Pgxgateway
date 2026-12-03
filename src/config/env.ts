@@ -59,6 +59,14 @@ export const config = {
       secret: process.env.GATEWAY_BRIDGE_2_SECRET || process.env.GATEWAY_BRIDGE_LEADS_SECRET || '',
       enabled: process.env.ENABLE_BRIDGE_2 !== 'false',
     },
+    zenvora: {
+      id: 'zenvora' as const,
+      name: 'Zendora Digital (Stripe #3 - B2B Leads)',
+      domain: 'zenvoradigital.shop',
+      url: process.env.ECOM_BRIDGE_7_URL || process.env.ECOM_BRIDGE_ZENVORA_URL || 'https://zenvoradigital.shop',
+      secret: process.env.GATEWAY_BRIDGE_7_SECRET || process.env.GATEWAY_BRIDGE_ZENVORA_SECRET || '',
+      enabled: process.env.ENABLE_BRIDGE_7 !== 'false' && process.env.ENABLE_BRIDGE_ZENVORA !== 'false',
+    },
   },
   resellerArxo: {
     apiKey: process.env.ARXO_RESELLER_API_KEY || '',

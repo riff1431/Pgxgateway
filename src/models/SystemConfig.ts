@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
@@ -11,6 +11,7 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'paygate',
   'card2crypto',
   'ultimate',
+  'zenvora',
 ] as const
 
 export interface IUltimateGatewayConfig {
