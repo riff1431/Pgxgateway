@@ -5,9 +5,13 @@ import {
   handleOnePayWebhook,
   handleWalletBridgeCallback,
   handleNowPaymentsWebhook,
+  getBridgeStripeConfig,
 } from '../controllers/webhook.controller.js'
 
 const router = Router()
+
+// Authenticated DB Stripe config pull for Bridge #1, #2, and #7
+router.get('/bridge-stripe-config/:bridgeProfile', getBridgeStripeConfig)
 
 // Internal settlement webhook forwarded from PGX Digital E-Commerce platform
 router.post('/gateway-settle', json(), handleGatewaySettlementWebhook)

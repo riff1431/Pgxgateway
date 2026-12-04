@@ -14,6 +14,21 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'zenvora',
 ] as const
 
+export interface IEcomBridgeStripeCredentials {
+  testPublishableKey: string
+  testSecretKey: string
+  testWebhookSecret: string
+  livePublishableKey: string
+  liveSecretKey: string
+  liveWebhookSecret: string
+}
+
+export interface IEcomBridgesStripeConfig {
+  marketplace: IEcomBridgeStripeCredentials
+  leads: IEcomBridgeStripeCredentials
+  zenvora: IEcomBridgeStripeCredentials
+}
+
 export interface IUltimateGatewayConfig {
   enabled: boolean
   dedupeWithOnePay: boolean
@@ -68,6 +83,7 @@ export interface ISystemConfig extends Document {
   paygate?: IWalletBridgeConfig
   card2crypto?: IWalletBridgeConfig
   ultimate?: IUltimateGatewayConfig
+  ecomBridges?: IEcomBridgesStripeConfig
   nowPayments?: {
     apiKey: string
     publicKey: string
@@ -119,6 +135,17 @@ function createWalletBridgeSchemaFields(defaults: {
       default: 'https://api.pgxgateway.com/api/v1/webhooks/wallet-bridge',
       trim: true,
     },
+  }
+}
+
+function createEcomBridgeStripeSchemaFields() {
+  return {
+    testPublishableKey: { type: String, default: '', trim: true },
+    testSecretKey: { type: String, default: '', trim: true },
+    testWebhookSecret: { type: String, default: '', trim: true },
+    livePublishableKey: { type: String, default: '', trim: true },
+    liveSecretKey: { type: String, default: '', trim: true },
+    liveWebhookSecret: { type: String, default: '', trim: true },
   }
 }
 
@@ -197,6 +224,11 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       maxPaygateFeePercent: { type: Number, default: 3, min: 1, max: 10 },
       includeCard2CryptoFallback: { type: Boolean, default: true },
       enabledSubBridges: { type: [String], default: ['1pay', 'paygate', 'card2crypto'] },
+    },
+    ecomBridges: {
+      marketplace: createEcomBridgeStripeSchemaFields(),
+      leads: createEcomBridgeStripeSchemaFields(),
+      zenvora: createEcomBridgeStripeSchemaFields(),
     },
     nowPayments: {
       apiKey: { type: String, default: '', trim: true },

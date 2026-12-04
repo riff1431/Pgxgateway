@@ -1,6 +1,13 @@
 import { Request, Response, NextFunction } from 'express'
 import crypto from 'node:crypto'
-import { SystemConfig, ISystemConfig, type BridgeProfile, type IWalletBridgeConfig, type WalletBridgeProviderId } from '../models/SystemConfig.js'
+import {
+  SystemConfig,
+  ISystemConfig,
+  type BridgeProfile,
+  type IEcomBridgeStripeCredentials,
+  type IWalletBridgeConfig,
+  type WalletBridgeProviderId,
+} from '../models/SystemConfig.js'
 import { Merchant } from '../models/Merchant.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
@@ -273,6 +280,40 @@ function applyWalletBridgeSettingsUpdate(
   return null
 }
 
+function serializeEcomBridgeEntry(entry?: Partial<IEcomBridgeStripeCredentials>) {
+  return {
+    testPublishableKey: entry?.testPublishableKey || '',
+    testSecretKey: maskSecretValue(entry?.testSecretKey),
+    testWebhookSecret: maskSecretValue(entry?.testWebhookSecret),
+    livePublishableKey: entry?.livePublishableKey || '',
+    liveSecretKey: maskSecretValue(entry?.liveSecretKey),
+    liveWebhookSecret: maskSecretValue(entry?.liveWebhookSecret),
+    hasTestSecretKey: Boolean(entry?.testSecretKey),
+    hasTestWebhookSecret: Boolean(entry?.testWebhookSecret),
+    hasLiveSecretKey: Boolean(entry?.liveSecretKey),
+    hasLiveWebhookSecret: Boolean(entry?.liveWebhookSecret),
+  }
+}
+
+function serializeEcomBridgesSettings(ecomBridges?: ISystemConfig['ecomBridges']) {
+  return {
+    marketplace: serializeEcomBridgeEntry(ecomBridges?.marketplace),
+    leads: serializeEcomBridgeEntry(ecomBridges?.leads),
+    zenvora: serializeEcomBridgeEntry(ecomBridges?.zenvora),
+  }
+}
+
+function emptyEcomBridgeEntry(): IEcomBridgeStripeCredentials {
+  return {
+    testPublishableKey: '',
+    testSecretKey: '',
+    testWebhookSecret: '',
+    livePublishableKey: '',
+    liveSecretKey: '',
+    liveWebhookSecret: '',
+  }
+}
+
 function serializeUltimateSettings(ult?: ISystemConfig['ultimate']) {
   const subs = sanitizeProviderIds(ult?.enabledSubBridges)
   return {
@@ -319,6 +360,7 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
+        ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
           btcAddress: config.cryptoWallets?.btcAddress || '3DyMA7VZavn4iA4m4scrjMHJyaEn1XRmaz',
@@ -572,6 +614,47 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       config.markModified('ultimate')
     }
 
+    if (req.body.ecomBridges && typeof req.body.ecomBridges === 'object') {
+      const incBridges = req.body.ecomBridges as Record<string, unknown>
+      if (!config.ecomBridges) {
+        config.ecomBridges = {
+          marketplace: emptyEcomBridgeEntry(),
+          leads: emptyEcomBridgeEntry(),
+          zenvora: emptyEcomBridgeEntry(),
+        }
+      }
+      for (const bKey of ['marketplace', 'leads', 'zenvora'] as const) {
+        const rawEntry = incBridges[bKey]
+        if (!rawEntry || typeof rawEntry !== 'object') continue
+        const entryObj = rawEntry as Record<string, unknown>
+        if (!config.ecomBridges[bKey]) {
+          config.ecomBridges[bKey] = emptyEcomBridgeEntry()
+        }
+        for (const pubField of ['testPublishableKey', 'livePublishableKey'] as const) {
+          if (typeof entryObj[pubField] === 'string') {
+            config.ecomBridges[bKey][pubField] = entryObj[pubField].trim()
+          }
+        }
+        for (const secField of [
+          'testSecretKey',
+          'testWebhookSecret',
+          'liveSecretKey',
+          'liveWebhookSecret',
+        ] as const) {
+          const val = entryObj[secField]
+          if (typeof val === 'string') {
+            const trimmed = val.trim()
+            if (trimmed === '') {
+              config.ecomBridges[bKey][secField] = ''
+            } else if (!trimmed.includes('...') && !trimmed.includes('••••')) {
+              config.ecomBridges[bKey][secField] = trimmed
+            }
+          }
+        }
+      }
+      config.markModified('ecomBridges')
+    }
+
     await config.save()
 
     return res.status(200).json({
@@ -593,6 +676,7 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
+        ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
     })
@@ -794,8 +878,15 @@ export async function createSetupCheckoutSession(req: AuthRequest, res: Response
     let lastErrorStatus = 502
     let lastErrorMessage = 'Failed to connect to E-Commerce payment bridge.'
 
+    const setupMode: 'test' | 'live' = config.stripe?.mode === 'live' ? 'live' : 'test'
+
     for (const activeBridge of bridgeCandidates) {
       try {
+        const bridgeStripeCfg = config.ecomBridges?.[activeBridge.id]
+        const dbStripeKey = (
+          setupMode === 'test' ? bridgeStripeCfg?.testSecretKey : bridgeStripeCfg?.liveSecretKey
+        )?.trim()
+
         const bridgeEndpoint = `${activeBridge.url.replace(/\/+$/, '')}/api/gateway-bridge/initiate`
         console.log(
           `[Setup Checkout] Routing setup fee payment through ${activeBridge.name} (${activeBridge.id}): ${bridgeEndpoint} for merchant ${merchant.refId}`
@@ -818,7 +909,8 @@ export async function createSetupCheckoutSession(req: AuthRequest, res: Response
             productName: `PGX Enterprise Software License & Merchant Onboarding Kit`,
             successUrl,
             cancelUrl,
-            mode: config.stripe?.mode === 'live' ? 'live' : 'test',
+            mode: setupMode,
+            ...(dbStripeKey ? { stripeSecretKey: dbStripeKey } : {}),
           }),
         })
 

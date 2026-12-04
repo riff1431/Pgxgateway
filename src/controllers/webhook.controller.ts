@@ -467,6 +467,51 @@ async function dispatchMerchantWebhook(merchant: any, txn: any, rawOrderId: stri
 }
 
 /**
+ * Authenticated config pull endpoint for e-commerce bridge microservices (Bridge #1, #2, #7).
+ * Allows bridge-service containers to pull DB-managed Stripe keys without redeploying env vars.
+ */
+export async function getBridgeStripeConfig(req: Request, res: Response): Promise<void> {
+  const bridgeProfile = String(req.params.bridgeProfile || '').trim().toLowerCase()
+  if (bridgeProfile !== 'marketplace' && bridgeProfile !== 'leads' && bridgeProfile !== 'zenvora') {
+    res.status(400).json({ success: false, error: 'Invalid bridge profile' })
+    return
+  }
+
+  const secretHeader =
+    (req.headers['x-gateway-bridge-secret'] as string) ||
+    (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7)
+      : '')
+  const incomingSecret = (secretHeader || '').trim()
+  const expectedSecret = (
+    config.bridges?.[bridgeProfile]?.secret ||
+    (bridgeProfile === 'marketplace' ? config.ecomBridge?.secret : '') ||
+    ''
+  ).trim()
+
+  if (!expectedSecret || !verifyTimingSafeSecret(incomingSecret, expectedSecret)) {
+    res.status(401).json({ success: false, error: 'Unauthorized: Invalid or missing gateway bridge secret' })
+    return
+  }
+
+  const sysCfg = await SystemConfig.findOne().select('ecomBridges').lean()
+  const entry = sysCfg?.ecomBridges?.[bridgeProfile]
+
+  res.status(200).json({
+    success: true,
+    bridgeProfile,
+    stripe: {
+      testPublishableKey: entry?.testPublishableKey || '',
+      testSecretKey: entry?.testSecretKey || '',
+      testWebhookSecret: entry?.testWebhookSecret || '',
+      livePublishableKey: entry?.livePublishableKey || '',
+      liveSecretKey: entry?.liveSecretKey || '',
+      liveWebhookSecret: entry?.liveWebhookSecret || '',
+    },
+  })
+}
+
+/**
  * Handles verified server-to-server settlement webhooks from PGX Digital E-Commerce (pgxdigital.shop).
  * Credits the merchant's MongoDB ledger and executes multi-tenant fee distributions.
  */
@@ -1706,6 +1751,10 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
     .sort({ createdAt: -1 })
     .limit(50)
 
+  const sysCfgForReconcile = pendingTxns.length > 0
+    ? await SystemConfig.findOne().select('ecomBridges').lean()
+    : null
+
   let checked = 0
   let markedFailed = 0
   const maxSessionAgeMs = 24 * 60 * 60 * 1000
@@ -1905,10 +1954,15 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
         bridgeKey === 'leads' || bridgeKey === 'zenvora'
           ? `${cleanBase.replace(/\/api\/gateway-bridge$/i, '')}/api/gateway-bridge/session-status/${encodeURIComponent(txn.stripeSessionId)}`
           : `${cleanBase}/session-status/${encodeURIComponent(txn.stripeSessionId)}`
+      const isTestSession = String(txn.stripeSessionId || '').startsWith('cs_test_')
+      const dbStripeEntry = sysCfgForReconcile?.ecomBridges?.[bridgeKey]
+      const dbStripeKey = (isTestSession ? dbStripeEntry?.testSecretKey : dbStripeEntry?.liveSecretKey)?.trim()
+
       const resp = await fetch(statusUrl, {
         method: 'GET',
         headers: {
           'x-gateway-bridge-secret': bridgeSecret,
+          ...(dbStripeKey ? { 'x-stripe-secret-key': dbStripeKey } : {}),
         },
         signal: AbortSignal.timeout(10000),
       })

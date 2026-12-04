@@ -5,7 +5,7 @@ import { config } from '../config/env.js'
 import { Merchant, type IMerchant } from '../models/Merchant.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
-import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
+import { SystemConfig, VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
   buildWalletBridgeRedirectUrl,
@@ -359,6 +359,17 @@ export async function executeBridgeCheckoutForMerchant(
     }
 
     try {
+      let dbStripeSecretKey: string | undefined
+      if (assignedBridgeKey === 'marketplace' || assignedBridgeKey === 'leads' || assignedBridgeKey === 'zenvora') {
+        const sysCfg = await SystemConfig.findOne().select('ecomBridges').lean()
+        const bridgeStripe = sysCfg?.ecomBridges?.[assignedBridgeKey]
+        const candidateKey =
+          effectiveMode === 'test' ? bridgeStripe?.testSecretKey : bridgeStripe?.liveSecretKey
+        if (typeof candidateKey === 'string' && candidateKey.trim()) {
+          dbStripeSecretKey = candidateKey.trim()
+        }
+      }
+
       const bridgeEndpoint = `${activeBridge.url.replace(/\/+$/, '')}/api/gateway-bridge/initiate`
       console.log(
         `[Checkout] Routing payment through ${activeBridge.name} [${activeBridge.domain}]: ${bridgeEndpoint} for merchant ${merchant.refId}`
@@ -381,6 +392,7 @@ export async function executeBridgeCheckoutForMerchant(
           successUrl: params.successUrl,
           cancelUrl: params.cancelUrl,
           mode: effectiveMode,
+          ...(dbStripeSecretKey ? { stripeSecretKey: dbStripeSecretKey } : {}),
         }),
       })
 
