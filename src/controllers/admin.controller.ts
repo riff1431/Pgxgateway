@@ -28,7 +28,19 @@ import {
   sanitizeGatewayConfigs,
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
-import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+
+function sanitizeCryptoPaymentForResponse(doc: Record<string, any>): void {
+  if (!doc.cryptoPayment) return
+  if (!hasSubmittedCryptoPayment(doc.cryptoPayment)) {
+    delete doc.cryptoPayment
+    return
+  }
+  const amt = doc.cryptoPayment.amount
+  if (amt === 450 || amt === undefined || amt === null) {
+    doc.cryptoPayment.amount = 999
+  }
+}
 
 // Admin / Reseller / Super Admin Login
 export async function adminLogin(req: Request, res: Response, next: NextFunction) {
@@ -277,9 +289,7 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
 
     const sanitizedMerchants = merchants.map((m) => {
       const doc: any = m.toObject ? m.toObject() : { ...m }
-      if (doc.cryptoPayment && (doc.cryptoPayment.amount === 450 || !doc.cryptoPayment.amount)) {
-        doc.cryptoPayment.amount = 999
-      }
+      sanitizeCryptoPaymentForResponse(doc)
       doc.unreadMessagesCount = unreadMap.get(String(m._id)) || 0
       return doc
     })
@@ -324,9 +334,7 @@ export async function getApplicationById(req: Request, res: Response, next: Next
     }
 
     const doc = merchant.toObject ? merchant.toObject() : { ...merchant }
-    if (doc.cryptoPayment && (doc.cryptoPayment.amount === 450 || !doc.cryptoPayment.amount)) {
-      doc.cryptoPayment.amount = 999
-    }
+    sanitizeCryptoPaymentForResponse(doc)
 
     res.status(200).json({
       success: true,
@@ -467,7 +475,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       // Automatically sync pending crypto payment amount & waived ($0) setup status
       const parsedSetupFee = parseSetupFeeUSD(merchant.offer.setupFee)
       if (parsedSetupFee !== undefined) {
-        if (merchant.cryptoPayment && merchant.cryptoPayment.status === 'pending') {
+        if (hasSubmittedCryptoPayment(merchant.cryptoPayment) && merchant.cryptoPayment?.status === 'pending') {
           merchant.cryptoPayment.amount = parsedSetupFee
         }
         if (parsedSetupFee === 0) {

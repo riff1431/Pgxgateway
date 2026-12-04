@@ -269,6 +269,26 @@ const gatewayRuleSchemaDefinition = {
   reserveDays: { type: Number, min: 0, max: 365 },
 }
 
+const cryptoPaymentSchemaDefinition = new Schema(
+  {
+    currency: { type: String, enum: ['BTC', 'USDC'] },
+    network: { type: String },
+    txHash: { type: String, trim: true, index: true },
+    senderAddress: { type: String, trim: true },
+    amount: { type: Number },
+    submittedAt: { type: Date },
+    status: {
+      type: String,
+      enum: ['pending', 'verified', 'rejected'],
+      index: true,
+    },
+    verifiedAt: { type: Date },
+    verifiedBy: { type: String },
+    notes: { type: String },
+  },
+  { _id: false }
+)
+
 const MerchantSchema = new Schema<IMerchant>(
   {
     // Step 1
@@ -494,23 +514,7 @@ const MerchantSchema = new Schema<IMerchant>(
     },
 
     // Crypto Payment Transfer Details
-    cryptoPayment: {
-      currency: { type: String, enum: ['BTC', 'USDC'] },
-      network: { type: String, default: '' },
-      txHash: { type: String, trim: true, index: true },
-      senderAddress: { type: String, trim: true },
-      amount: { type: Number },
-      submittedAt: { type: Date },
-      status: {
-        type: String,
-        enum: ['pending', 'verified', 'rejected'],
-        default: 'pending',
-        index: true,
-      },
-      verifiedAt: { type: Date },
-      verifiedBy: { type: String },
-      notes: { type: String, default: '' },
-    },
+    cryptoPayment: cryptoPaymentSchemaDefinition,
 
     // Arxopay Wholesale Go-Live & Monthly Maintenance Crypto Records
     arxopayWholesale: {

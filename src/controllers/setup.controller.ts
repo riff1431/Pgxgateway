@@ -28,7 +28,7 @@ import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
-import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 
 type EcomBridgeKey = 'marketplace' | 'leads' | 'zenvora'
 
@@ -823,7 +823,7 @@ export async function getMerchantSetupStatus(req: AuthRequest, res: Response, ne
           btcAddress: config.cryptoWallets?.btcAddress || '3DyMA7VZavn4iA4m4scrjMHJyaEn1XRmaz',
           usdcEthAddress: config.cryptoWallets?.usdcEthAddress || '0x4520FBE6d418c1bAcE97A1E517e5Be2d78eb9598',
         },
-        cryptoPayment: merchant.cryptoPayment || null,
+        cryptoPayment: hasSubmittedCryptoPayment(merchant.cryptoPayment) ? merchant.cryptoPayment : null,
       },
     })
   } catch (error) {
@@ -1334,13 +1334,24 @@ export async function verifyCryptoPayment(req: AdminRequest, res: Response, next
       return res.status(404).json({ success: false, message: 'Merchant not found' })
     }
 
-    if (!merchant.cryptoPayment) {
-      return res.status(400).json({ success: false, message: 'No crypto payment submission found for this merchant' })
+    if (!hasSubmittedCryptoPayment(merchant.cryptoPayment)) {
+      if (action === 'reject') {
+        merchant.cryptoPayment = undefined
+        await merchant.save()
+        return res.status(200).json({
+          success: true,
+          message: 'Cleared empty crypto payment status',
+          merchant,
+        })
+      }
+      if (!activateLive) {
+        return res.status(400).json({ success: false, message: 'No crypto payment submission found for this merchant' })
+      }
     }
 
     const config = await getOrCreateSystemConfig()
 
-    if (action === 'reject') {
+    if (action === 'reject' && merchant.cryptoPayment) {
       merchant.cryptoPayment.status = 'rejected'
       merchant.cryptoPayment.notes = notes || 'Transaction hash could not be verified on blockchain.'
       merchant.setupStatus = 'pending_payment'
@@ -1361,15 +1372,21 @@ export async function verifyCryptoPayment(req: AdminRequest, res: Response, next
     }
 
     // Approve / Verify
-    merchant.cryptoPayment.status = 'verified'
-    merchant.cryptoPayment.verifiedAt = new Date()
-    merchant.cryptoPayment.verifiedBy = req.admin?.email || 'super_admin'
-    if (notes) merchant.cryptoPayment.notes = notes
+    const hasRealCryptoProof = hasSubmittedCryptoPayment(merchant.cryptoPayment)
+    if (hasRealCryptoProof && merchant.cryptoPayment) {
+      merchant.cryptoPayment.status = 'verified'
+      merchant.cryptoPayment.verifiedAt = new Date()
+      merchant.cryptoPayment.verifiedBy = req.admin?.email || 'super_admin'
+      if (notes) merchant.cryptoPayment.notes = notes
+    } else {
+      merchant.cryptoPayment = undefined
+    }
 
     let rawSetupFee =
-      merchant.cryptoPayment.amount !== undefined &&
-      merchant.cryptoPayment.amount !== null &&
-      merchant.cryptoPayment.amount !== 450
+      hasRealCryptoProof &&
+      merchant.cryptoPayment?.amount !== undefined &&
+      merchant.cryptoPayment?.amount !== null &&
+      merchant.cryptoPayment?.amount !== 450
         ? merchant.cryptoPayment.amount
         : (config.setupFeePriceUSD ?? 999.0)
     const parsedOfferFee = parseSetupFeeUSD(merchant.offer?.setupFee)
@@ -1377,14 +1394,26 @@ export async function verifyCryptoPayment(req: AdminRequest, res: Response, next
       rawSetupFee = parsedOfferFee
     }
     merchant.setupFeeAmount = rawSetupFee
-    merchant.setupPaidAt = new Date()
-    merchant.setupStatus = 'information_pending'
+    merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+    if (isSetupPaymentPendingStatus(merchant.setupStatus) || merchant.setupStatus === 'crypto_pending') {
+      merchant.setupStatus = rawSetupFee === 0 ? 'paid_setup' : 'information_pending'
+    }
 
     if (activateLive) {
+      merchant.applicationStatus = 'approved'
       merchant.accountMode = 'live'
-      if (merchant.trial) {
-        merchant.trial.isActive = false
-        merchant.trial.status = 'converted'
+      merchant.trial = {
+        isActive: false,
+        startedAt: merchant.trial?.startedAt,
+        expiresAt: merchant.trial?.expiresAt,
+        trialDurationHours: merchant.trial?.trialDurationHours || 24,
+        status: 'converted',
+        maxTestAmount: merchant.trial?.maxTestAmount || 100,
+      }
+      if (merchant.liveActivationRequest && merchant.liveActivationRequest.status === 'pending') {
+        merchant.liveActivationRequest.status = 'approved'
+        merchant.liveActivationRequest.reviewedAt = new Date()
+        merchant.liveActivationRequest.reviewedBy = req.admin?.email || 'super_admin'
       }
     }
 
@@ -1410,14 +1439,25 @@ export async function verifyCryptoPayment(req: AdminRequest, res: Response, next
     // Notify Merchant
     await Notification.create({
       merchantId: merchant._id,
-      title: '✅ Crypto Payment Verified & Confirmed',
-      content: `Your ${merchant.cryptoPayment.currency} setup payment ($${rawSetupFee}) has been verified on blockchain. Gateway integration is now unlocked!`,
+      title: activateLive ? 'Live Processing Activated & Confirmed' : '✅ Crypto Payment Verified & Confirmed',
+      content: hasRealCryptoProof
+        ? `Your ${merchant.cryptoPayment?.currency || 'Crypto'} setup payment ($${rawSetupFee}) has been verified on blockchain. Gateway integration is now unlocked!`
+        : `Your setup status ($${rawSetupFee}) has been confirmed and Live Processing is now active!`,
       type: 'system',
     })
 
     emitToMerchant(String(merchant._id), 'setup_status_updated', {
       setupStatus: merchant.setupStatus,
       accountMode: merchant.accountMode,
+      applicationStatus: merchant.applicationStatus,
+    })
+
+    emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
+      applicationStatus: merchant.applicationStatus,
+      accountMode: merchant.accountMode,
+      setupStatus: merchant.setupStatus,
+      trial: merchant.trial,
+      refId: merchant.refId,
     })
 
     return res.status(200).json({

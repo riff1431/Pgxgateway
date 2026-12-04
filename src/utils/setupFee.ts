@@ -22,3 +22,24 @@ export function isSetupPaymentPendingStatus(status?: string | null): boolean {
   const normalized = String(status || 'pending_payment').trim().toLowerCase()
   return normalized === 'pending_payment' || normalized === 'payment_pending'
 }
+
+export interface CryptoPaymentLike {
+  currency?: string | null
+  txHash?: string | null
+  submittedAt?: Date | string | null
+  status?: string | null
+  amount?: number | null
+}
+
+/**
+ * Returns true only when a merchant actually submitted crypto payment proof,
+ * filtering out legacy empty Mongoose subdocument defaults ({ status: 'pending', network: '', notes: '' }).
+ */
+export function hasSubmittedCryptoPayment(cp?: CryptoPaymentLike | null): boolean {
+  if (!cp || typeof cp !== 'object') return false
+  return Boolean(
+    (typeof cp.txHash === 'string' && cp.txHash.trim().length > 0) ||
+      (typeof cp.currency === 'string' && cp.currency.trim().length > 0) ||
+      cp.submittedAt
+  )
+}
