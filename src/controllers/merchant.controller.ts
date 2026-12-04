@@ -1,11 +1,13 @@
 import { Request, Response, NextFunction } from 'express'
 import { Merchant } from '../models/Merchant.js'
 import { Notification } from '../models/Notification.js'
+import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+import { getEnabledBridgesForMerchant, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 // Update Step 2: Business & Processing Information
 export async function updateStep2(req: AuthRequest, res: Response, next: NextFunction) {
@@ -445,11 +447,26 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
     }
 
     const merchant = await Merchant.findById(merchantId).select(
-      'refId legalName fullName payoutSettings payoutHistory balance'
+      'refId legalName fullName resellerId assignedBridge gatewayConfigs offer payoutSettings payoutHistory balance'
     )
     if (!merchant || !merchant.refId) {
       return res.status(404).json({ success: false, message: 'Merchant reference not found.' })
     }
+
+    const resellerId = merchant.resellerId || 'admin_root'
+    const resellerConfig = await ResellerConfig.findOne({ resellerId }).select(
+      'feeSettings defaultBridge'
+    )
+    const primaryBridge =
+      getEnabledBridgesForMerchant(merchant, resellerConfig?.defaultBridge)[0]?.id ||
+      merchant.assignedBridge ||
+      'marketplace'
+    const resolvedTerms = resolveGatewaySettlementTerms(
+      merchant,
+      primaryBridge,
+      resellerConfig,
+      resellerId
+    )
 
     const now = new Date()
 
@@ -541,6 +558,12 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
         rollingReserveBalance: parseFloat(rollingReserveBalance.toFixed(2)),
         totalDeposited: parseFloat(totalDeposited.toFixed(2)),
         totalCount: transactions.length,
+      },
+      terms: {
+        holdDays: resolvedTerms.holdDays,
+        reserveRate: resolvedTerms.reserveRate,
+        reserveDays: resolvedTerms.reserveDays,
+        tier: resolvedTerms.merchantTier,
       },
     })
   } catch (error) {
