@@ -1738,18 +1738,29 @@ export async function markTransactionFailed(params: {
   }
 }
 
-export async function reconcilePendingTransactions(olderThanMinutes = 15): Promise<{
+const pendingReconcileThrottle = new Map<string, number>()
+
+export async function reconcilePendingTransactions(
+  olderThanMinutes = 1,
+  options?: { merchantRefId?: string; limit?: number }
+): Promise<{
   checked: number
   markedFailed: number
+  settled: number
 }> {
   const cutoff = new Date(Date.now() - Math.max(0, olderThanMinutes) * 60 * 1000)
-  const pendingTxns = await Transaction.find({
+  const query: Record<string, any> = {
     status: 'pending',
     createdAt: { $lte: cutoff },
     stripeSessionId: { $exists: true, $ne: '' },
-  })
+  }
+  if (options?.merchantRefId) {
+    query.merchantRefId = options.merchantRefId.toUpperCase().trim()
+  }
+
+  const pendingTxns = await Transaction.find(query)
     .sort({ createdAt: -1 })
-    .limit(50)
+    .limit(options?.limit || 50)
 
   const sysCfgForReconcile = pendingTxns.length > 0
     ? await SystemConfig.findOne().select('ecomBridges').lean()
@@ -1757,7 +1768,10 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
 
   let checked = 0
   let markedFailed = 0
+  let settledCount = 0
   const maxSessionAgeMs = 24 * 60 * 60 * 1000
+  const ecomAbandonedAgeMs = 45 * 60 * 1000
+  const requiresActionAbandonedAgeMs = 10 * 60 * 1000
 
   for (const txn of pendingTxns) {
     checked++
@@ -1977,13 +1991,52 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
         hasPaymentError?: boolean
         failureReason?: string
         declineCode?: string
+        grossAmount?: number
+        currency?: string
+        customerEmail?: string
+        customerName?: string
+      }
+
+      if (data.paymentStatus === 'paid' || data.sessionStatus === 'complete') {
+        await settleGatewayTransaction({
+          stripeSessionId: txn.stripeSessionId,
+          merchantRefId: txn.merchantRefId,
+          resellerId: String(txn.resellerId || 'admin_root'),
+          orderId: txn.orderId || '',
+          grossAmount: typeof data.grossAmount === 'number' && data.grossAmount > 0 ? data.grossAmount : txn.grossAmount,
+          currency: data.currency || txn.currency || 'USD',
+          customerEmail: data.customerEmail || txn.customerEmail,
+          customerName: data.customerName || txn.customerName,
+          detectedBridge: bridgeKey,
+          metadata: { reconciled: true },
+        })
+        settledCount++
+        continue
       }
 
       const ageMs = Date.now() - new Date(txn.createdAt).getTime()
-      const isExpired = data.sessionStatus === 'expired' || (data.sessionStatus === 'open' && ageMs > maxSessionAgeMs)
-      const isFailed = Boolean(data.hasPaymentError) || data.paymentIntentStatus === 'canceled'
+      const isRequiresActionStuck =
+        data.paymentIntentStatus === 'requires_action' && ageMs >= requiresActionAbandonedAgeMs
+      const isExpired =
+        data.sessionStatus === 'expired' ||
+        (data.sessionStatus === 'open' && ageMs >= ecomAbandonedAgeMs)
+      const isFailed =
+        Boolean(data.hasPaymentError) ||
+        data.paymentIntentStatus === 'canceled' ||
+        isRequiresActionStuck
 
       if (isExpired || isFailed) {
+        const fallbackReason = isRequiresActionStuck
+          ? '3DS / verification challenge not completed (abandoned or blocked)'
+          : isExpired
+            ? 'Checkout incomplete / customer left before paying'
+            : 'Payment declined or blocked in Stripe'
+        const fallbackCode = isRequiresActionStuck
+          ? 'authentication_incomplete'
+          : isExpired
+            ? 'checkout.incomplete'
+            : 'payment_failed'
+
         const result = await markTransactionFailed({
           stripeSessionId: txn.stripeSessionId,
           stripePaymentIntentId: data.paymentIntentId,
@@ -1992,11 +2045,11 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
           orderId: txn.orderId,
           grossAmount: txn.grossAmount,
           currency: txn.currency,
+          customerEmail: data.customerEmail || txn.customerEmail,
+          customerName: data.customerName || txn.customerName,
           bridgeProfile: bridgeKey,
-          failureReason:
-            data.failureReason ||
-            (isExpired ? 'Checkout session expired without payment' : 'Payment declined or blocked in Stripe'),
-          declineCode: data.declineCode || (isExpired ? 'checkout.session.expired' : 'payment_failed'),
+          failureReason: data.failureReason || fallbackReason,
+          declineCode: data.declineCode || fallbackCode,
         })
         if (result.updated) markedFailed++
       }
@@ -2005,7 +2058,24 @@ export async function reconcilePendingTransactions(olderThanMinutes = 15): Promi
     }
   }
 
-  return { checked, markedFailed }
+  return { checked, markedFailed, settled: settledCount }
+}
+
+export async function reconcilePendingIfStale(merchantRefId?: string): Promise<void> {
+  const key = merchantRefId ? merchantRefId.toUpperCase().trim() : '__all__'
+  const now = Date.now()
+  const lastRun = pendingReconcileThrottle.get(key) || 0
+  if (now - lastRun < 20_000) return
+  pendingReconcileThrottle.set(key, now)
+
+  try {
+    await Promise.race([
+      reconcilePendingTransactions(1, { merchantRefId, limit: 15 }),
+      new Promise<void>((resolve) => setTimeout(resolve, 3500)),
+    ])
+  } catch (err: any) {
+    console.warn(`[Reconcile Stale] Error during quick sync for ${key}: ${err.message}`)
+  }
 }
 
 export async function handleReconcilePendingTransactions(req: Request, res: Response): Promise<void> {

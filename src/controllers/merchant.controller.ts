@@ -8,6 +8,7 @@ import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.serv
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 import { getEnabledBridgesForMerchant, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
+import { reconcilePendingIfStale } from './webhook.controller.js'
 
 // Update Step 2: Business & Processing Information
 export async function updateStep2(req: AuthRequest, res: Response, next: NextFunction) {
@@ -467,6 +468,8 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
       resellerConfig,
       resellerId
     )
+
+    await reconcilePendingIfStale(merchant.refId)
 
     const now = new Date()
 

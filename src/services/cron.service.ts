@@ -7,6 +7,7 @@ import { reconcilePendingTransactions } from '../controllers/webhook.controller.
 import { runAutomatedNowPaymentsPayoutCycle } from './nowpayments.service.js'
 
 let isCronRunning = false
+let isPendingReconcileRunning = false
 
 export async function runDailyReserveAndHoldEvaluation() {
   const now = new Date()
@@ -86,15 +87,21 @@ export function initCronJobs() {
 
   console.log('[Cron Service] Registered Daily Subscription & Settlement Evaluation Job (00:00 UTC).')
 
-  // Reconcile stuck pending transactions (declined/blocked/expired in Stripe) every 15 minutes
-  cron.schedule('*/15 * * * *', async () => {
+  // Reconcile stuck pending transactions (declined/blocked/incomplete in Stripe) every 2 minutes
+  cron.schedule('*/2 * * * *', async () => {
+    if (isPendingReconcileRunning) return
+    isPendingReconcileRunning = true
     try {
-      const { checked, markedFailed } = await reconcilePendingTransactions(30)
-      if (markedFailed > 0) {
-        console.log(`[Cron Service] Reconciled ${checked} pending transactions; marked ${markedFailed} as failed.`)
+      const { checked, markedFailed, settled } = await reconcilePendingTransactions(1)
+      if (markedFailed > 0 || settled > 0) {
+        console.log(
+          `[Cron Service] Reconciled ${checked} pending transactions; marked ${markedFailed} failed, settled ${settled}.`
+        )
       }
     } catch (error) {
       console.error('[Cron Service] Error reconciling pending transactions:', error)
+    } finally {
+      isPendingReconcileRunning = false
     }
   })
 }

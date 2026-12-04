@@ -29,6 +29,7 @@ import {
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
 import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+import { reconcilePendingIfStale } from './webhook.controller.js'
 
 function sanitizeCryptoPaymentForResponse(doc: Record<string, any>): void {
   if (!doc.cryptoPayment) return
@@ -1522,6 +1523,12 @@ export async function updateResellerStripeConfig(req: AdminRequest, res: Respons
 export async function getAdminTransactions(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const { status, search, refId, page = '1', limit = '25' } = req.query
+
+    if (status !== 'succeeded') {
+      await reconcilePendingIfStale(
+        typeof refId === 'string' && refId.trim() ? refId.toUpperCase().trim() : undefined
+      )
+    }
 
     const andConditions: Record<string, unknown>[] = []
 
