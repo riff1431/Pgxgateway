@@ -18,7 +18,7 @@ import {
   verifyTimingSafeSecret,
   verifyWalletBridgePaymentStatus,
 } from '../services/walletBridge.service.js'
-import { resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
+import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -285,13 +285,11 @@ async function processSuccessfulCheckout(
     }
   }
 
-  // Parse merchant's assigned rate (e.g. from offer.rate "15%")
+  // Parse merchant's assigned rate (e.g. from offer.rate "12.5% + $0.30")
   let merchantConfiguredRate = resellerConfig.feeSettings?.merchantFeeRate || 12.0
-  if (merchant.offer?.rate) {
-    const parsedRate = parseFloat(String(merchant.offer.rate).replace(/[^0-9.]/g, ''))
-    if (!isNaN(parsedRate) && parsedRate >= platformFeeRate) {
-      merchantConfiguredRate = parsedRate
-    }
+  const parsedOfferRate = parseOfferRateString(merchant.offer?.rate)
+  if (parsedOfferRate.ratePct !== undefined && parsedOfferRate.ratePct >= platformFeeRate) {
+    merchantConfiguredRate = parsedOfferRate.ratePct
   }
 
   const resellerFeeRate = Math.max(platformFeeRate, merchantConfiguredRate)

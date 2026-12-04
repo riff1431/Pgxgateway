@@ -136,12 +136,12 @@ export function isBridgeAllowedForMerchant(
 }
 
 /**
- * Parses legacy offer strings like "9.0% + $0.30" or "12% + 0.50" into { ratePct, fixedCents }.
+ * Parses legacy offer strings like "9.0% + $0.30", "12.5% + .30c", "12.5% + 30c", or "12% + 0.50" into { ratePct, fixedCents }.
  */
 export function parseOfferRateString(rateStr?: string): { ratePct?: number; fixedCents?: number } {
   if (!rateStr || typeof rateStr !== 'string') return {}
   const pctMatch = rateStr.match(/(\d+(?:\.\d+)?)\s*%/)
-  const fixedMatch = rateStr.match(/\+\s*\$?\s*(\d+(?:\.\d+)?|\.\d+)/)
+  const fixedMatch = rateStr.match(/\+\s*(\$)?\s*(\d+(?:\.\d+)?|\.\d+)\s*(cents?|¢|c)?/i)
   const fallbackSingle = !pctMatch ? rateStr.match(/(\d+(?:\.\d+)?)/) : null
 
   const ratePct = pctMatch
@@ -149,11 +149,22 @@ export function parseOfferRateString(rateStr?: string): { ratePct?: number; fixe
     : fallbackSingle
       ? parseFloat(fallbackSingle[1])
       : undefined
-  const fixedDollars = fixedMatch ? parseFloat(fixedMatch[1]) : undefined
-  const fixedCents =
-    fixedDollars !== undefined && !isNaN(fixedDollars) && fixedDollars >= 0
-      ? Math.round(fixedDollars * 100)
-      : undefined
+
+  let fixedCents: number | undefined
+  if (fixedMatch) {
+    const hasDollar = Boolean(fixedMatch[1])
+    const rawNum = fixedMatch[2]
+    const hasCentUnit = Boolean(fixedMatch[3])
+    const parsedVal = parseFloat(rawNum)
+    if (!isNaN(parsedVal) && parsedVal >= 0) {
+      // Treat integer values explicitly labeled in cents (e.g. "30c", "30 cents") as cents,
+      // while "$0.30", "0.30", ".30c", or "0.30c" are dollar amounts converted to cents.
+      fixedCents =
+        !hasDollar && hasCentUnit && !rawNum.includes('.')
+          ? Math.round(parsedVal)
+          : Math.round(parsedVal * 100)
+    }
+  }
 
   return {
     ratePct: ratePct !== undefined && !isNaN(ratePct) ? ratePct : undefined,

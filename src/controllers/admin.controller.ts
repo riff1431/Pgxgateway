@@ -340,7 +340,7 @@ export async function getApplicationById(req: Request, res: Response, next: Next
 export async function reviewApplication(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const { id } = req.params
-    const { status: requestedStatus, preserveStatus, offer, notes, approveMode, trialHours, assignedBridge } = req.body
+    const { status: requestedStatus, preserveStatus, offer, notes, approveMode, trialHours, assignedBridge, gatewayConfigs } = req.body
 
     const merchant = await Merchant.findById(id)
     if (!merchant) {
@@ -480,7 +480,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       }
 
       // Sync single active gateway rule (fee %, flat fee, hold days, reserve) when applicable
-      if (isNowAvailable && offer.syncGatewayRules !== false) {
+      if (isNowAvailable && offer.syncGatewayRules !== false && gatewayConfigs === undefined) {
         syncPrimaryGatewayRuleFromOffer(merchant, merchant.offer)
         merchant.markModified('gatewayConfigs')
       }
@@ -491,7 +491,36 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       req.admin?.resellerId === 'admin_root' ||
       req.admin?.resellerId === 'super_admin_root'
 
-    if (isPlatformRoot && assignedBridge && VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
+    if (isPlatformRoot && gatewayConfigs !== undefined) {
+      const sanitized = sanitizeGatewayConfigs(gatewayConfigs)
+      if (!sanitized) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid gatewayConfigs payload.',
+        })
+      }
+      const enabledCount = VALID_BRIDGE_PROFILES.filter(
+        (bridge) => Boolean(sanitized[bridgeToConfigKey(bridge)]?.enabled)
+      ).length
+      if (enabledCount === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'At least one payment gateway must remain enabled for the merchant.',
+        })
+      }
+      merchant.gatewayConfigs = sanitized
+      merchant.markModified('gatewayConfigs')
+
+      const preferredPrimary =
+        assignedBridge && VALID_BRIDGE_PROFILES.includes(assignedBridge)
+          ? assignedBridge
+          : merchant.assignedBridge || 'marketplace'
+      if (sanitized[bridgeToConfigKey(preferredPrimary)]?.enabled) {
+        merchant.assignedBridge = preferredPrimary
+      } else {
+        merchant.assignedBridge = getEnabledBridgesForMerchant(merchant)[0]?.id || 'marketplace'
+      }
+    } else if (isPlatformRoot && assignedBridge && VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
       merchant.assignedBridge = assignedBridge
     }
 
