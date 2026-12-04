@@ -5,6 +5,7 @@ import { Transaction } from '../models/Transaction.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { emitToMerchant, emitToAdmins, WS_EVENTS } from '../services/socket.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
+import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 
 // Update Step 2: Business & Processing Information
 export async function updateStep2(req: AuthRequest, res: Response, next: NextFunction) {
@@ -242,6 +243,16 @@ export async function acceptProcessingOffer(req: AuthRequest, res: Response, nex
 
     merchant.offer.accepted = true
     merchant.offer.acceptedAt = new Date()
+
+    const parsedSetupFee = parseSetupFeeUSD(merchant.offer.setupFee)
+    let unlockedWaivedSetup = false
+    if (parsedSetupFee === 0 && isSetupPaymentPendingStatus(merchant.setupStatus)) {
+      merchant.setupFeeAmount = 0
+      merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+      merchant.setupStatus = 'paid_setup'
+      unlockedWaivedSetup = true
+    }
+
     await merchant.save()
 
     // Notification
@@ -264,8 +275,19 @@ export async function acceptProcessingOffer(req: AuthRequest, res: Response, nex
 
     emitToMerchant(String(merchant._id), WS_EVENTS.OFFER_UPDATED, {
       offer: merchant.offer,
+      ...(unlockedWaivedSetup ? { setupStatus: merchant.setupStatus, setupFeeAmount: 0 } : {}),
       timestamp: new Date().toISOString(),
     })
+    if (unlockedWaivedSetup) {
+      emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
+        applicationStatus: merchant.applicationStatus,
+        accountMode: merchant.accountMode,
+        setupStatus: merchant.setupStatus,
+        setupFeeAmount: 0,
+        refId: merchant.refId,
+        timestamp: new Date().toISOString(),
+      })
+    }
     emitToMerchant(String(merchant._id), WS_EVENTS.NEW_NOTIFICATION, {
       notification: notif,
       unreadCount,

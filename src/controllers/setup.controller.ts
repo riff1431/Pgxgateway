@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express'
 import crypto from 'node:crypto'
-import { SystemConfig, ISystemConfig, type IWalletBridgeConfig, type WalletBridgeProviderId } from '../models/SystemConfig.js'
+import { SystemConfig, ISystemConfig, type BridgeProfile, type IWalletBridgeConfig, type WalletBridgeProviderId } from '../models/SystemConfig.js'
 import { Merchant } from '../models/Merchant.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
@@ -21,6 +21,67 @@ import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
+import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+
+type EcomBridgeKey = 'marketplace' | 'leads' | 'zenvora'
+
+function resolveMerchantSetupFeeUSD(merchant: { offer?: { setupFee?: string } }, config: ISystemConfig): number {
+  let rawSetupFee = config.setupFeePriceUSD ?? 999.0
+  if (rawSetupFee === 450) rawSetupFee = 999.0
+  const parsedOfferFee = parseSetupFeeUSD(merchant.offer?.setupFee)
+  if (parsedOfferFee !== undefined) {
+    rawSetupFee = parsedOfferFee
+  }
+  return rawSetupFee
+}
+
+function resolveSetupBridgeCandidates(merchant: { assignedBridge?: BridgeProfile }): Array<{
+  id: EcomBridgeKey
+  name: string
+  url: string
+  secret: string
+  enabled: boolean
+}> {
+  const bridges = envConfig.bridges || {}
+  const envPreferred = String(process.env.SETUP_CHECKOUT_BRIDGE || '').trim().toLowerCase()
+  const isEcomKey = (v: unknown): v is EcomBridgeKey =>
+    v === 'marketplace' || v === 'leads' || v === 'zenvora'
+
+  const orderedKeys: EcomBridgeKey[] = []
+  if (isEcomKey(envPreferred)) orderedKeys.push(envPreferred)
+  if (isEcomKey(merchant.assignedBridge) && !orderedKeys.includes(merchant.assignedBridge)) {
+    orderedKeys.push(merchant.assignedBridge)
+  }
+  for (const k of ['marketplace', 'leads', 'zenvora'] as const) {
+    if (!orderedKeys.includes(k)) orderedKeys.push(k)
+  }
+
+  const candidates = orderedKeys
+    .map((key) => {
+      const entry = bridges[key]
+      if (!entry) return null
+      return {
+        id: key,
+        name: entry.name || key,
+        url: String(entry.url || '').trim(),
+        secret: String(entry.secret || '').trim(),
+        enabled: Boolean(entry.enabled),
+      }
+    })
+    .filter((c): c is NonNullable<typeof c> => Boolean(c && c.enabled && c.url && c.secret))
+
+  if (candidates.length === 0 && envConfig.ecomBridge?.enabled && envConfig.ecomBridge?.url && envConfig.ecomBridge?.secret) {
+    candidates.push({
+      id: 'marketplace',
+      name: 'PGX MarketPlace (Legacy E-Com Bridge)',
+      url: envConfig.ecomBridge.url.trim(),
+      secret: envConfig.ecomBridge.secret.trim(),
+      enabled: true,
+    })
+  }
+
+  return candidates
+}
 
 async function getOrCreateSystemConfig(): Promise<ISystemConfig> {
   let config = await SystemConfig.findOne()
@@ -620,15 +681,25 @@ export async function getMerchantSetupStatus(req: AuthRequest, res: Response, ne
     }
 
     const config = await getOrCreateSystemConfig()
+    const rawSetupFee = resolveMerchantSetupFeeUSD(merchant, config)
 
-    let rawSetupFee = config.setupFeePriceUSD || 999.0
-    if (rawSetupFee === 450) rawSetupFee = 999.0
-    if (merchant.offer?.setupFee) {
-      const parsed = parseFloat(String(merchant.offer.setupFee).replace(/[^0-9.]/g, ''))
-      if (!isNaN(parsed) && parsed > 0) {
-        rawSetupFee = parsed
-      }
+    if (
+      rawSetupFee === 0 &&
+      isSetupPaymentPendingStatus(merchant.setupStatus) &&
+      (merchant.accountMode === 'live' || merchant.offer?.accepted)
+    ) {
+      merchant.setupFeeAmount = 0
+      merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+      merchant.setupStatus = 'paid_setup'
+      await merchant.save()
     }
+
+    const resolvedSetupFeeAmount =
+      rawSetupFee === 0
+        ? 0
+        : merchant.setupFeeAmount !== undefined && merchant.setupFeeAmount !== null
+          ? merchant.setupFeeAmount
+          : rawSetupFee
 
     return res.status(200).json({
       success: true,
@@ -640,7 +711,7 @@ export async function getMerchantSetupStatus(req: AuthRequest, res: Response, ne
         websiteDomain: merchant.websiteDomain || merchant.website || '',
         gitRepoUrl: merchant.gitRepoUrl || '',
         setupStatus: merchant.setupStatus || 'pending_payment',
-        setupFeeAmount: merchant.setupFeeAmount || rawSetupFee,
+        setupFeeAmount: resolvedSetupFeeAmount,
         setupPaidAt: merchant.setupPaidAt || null,
         gitCollabStatus: merchant.gitCollabStatus || 'pending',
         envConfig: merchant.envConfig || '',
@@ -693,123 +764,136 @@ export async function createSetupCheckoutSession(req: AuthRequest, res: Response
     const successUrl = `${appOrigin}/dashboard?tab=integration&setup_payment=success&session_id={CHECKOUT_SESSION_ID}`
     const cancelUrl = `${appOrigin}/dashboard?tab=integration&setup_payment=cancelled`
 
-    let rawSetupFee = config.setupFeePriceUSD || 999.0
-    if (rawSetupFee === 450) rawSetupFee = 999.0
-    if (merchant.offer?.setupFee) {
-      const parsed = parseFloat(String(merchant.offer.setupFee).replace(/[^0-9.]/g, ''))
-      if (!isNaN(parsed) && parsed > 0) {
-        rawSetupFee = parsed
+    const rawSetupFee = resolveMerchantSetupFeeUSD(merchant, config)
+    if (rawSetupFee <= 0) {
+      if (isSetupPaymentPendingStatus(merchant.setupStatus)) {
+        merchant.setupFeeAmount = 0
+        merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+        merchant.setupStatus = 'paid_setup'
+        await merchant.save()
       }
+      return res.status(400).json({
+        success: false,
+        message: 'Setup fee is waived ($0). No card payment is required.',
+      })
     }
 
     // 3% Stripe processing fee surcharge as requested by client
     const stripeSurcharge = Math.round(rawSetupFee * 0.03 * 100) / 100
     const totalAmountWithSurcharge = Math.round((rawSetupFee + stripeSurcharge) * 100) / 100
 
-    // Route strictly and exclusively through E-Commerce Payment Bridge (pgxdigital.shop)
-    // Stripe lives strictly in the e-commerce store (pgx_gateway_ecom)
-    if (!envConfig.ecomBridge?.enabled || !envConfig.ecomBridge?.url) {
+    const bridgeCandidates = resolveSetupBridgeCandidates(merchant)
+    if (bridgeCandidates.length === 0) {
       return res.status(503).json({
         success: false,
         message: 'E-Commerce payment gateway bridge is currently offline or disabled. Please contact administration.',
       })
     }
 
-    try {
-      const bridgeEndpoint = `${envConfig.ecomBridge.url.replace(/\/+$/, '')}/api/gateway-bridge/initiate`
-      console.log(`[Setup Checkout] Routing setup fee payment strictly through E-Commerce Bridge: ${bridgeEndpoint} for merchant ${merchant.refId}`)
+    const setupOrderId = `SETUP-${merchant._id.toString().slice(-6).toUpperCase()}`
+    let lastErrorStatus = 502
+    let lastErrorMessage = 'Failed to connect to E-Commerce payment bridge.'
 
-      const setupOrderId = `SETUP-${merchant._id.toString().slice(-6).toUpperCase()}`
-      const bridgeRes = await fetch(bridgeEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-gateway-bridge-secret': envConfig.ecomBridge.secret,
-        },
-        body: JSON.stringify({
-          merchantRefId: merchant.refId || String(merchant._id),
-          resellerId: merchant.resellerId || 'admin_root',
-          orderId: setupOrderId,
-          amount: totalAmountWithSurcharge,
-          currency: 'USD',
-          customerEmail: merchant.businessEmail,
-          customerName: merchant.legalName || merchant.fullName,
-          productName: `PGX Enterprise Software License & Merchant Onboarding Kit`,
-          successUrl,
-          cancelUrl,
-          mode: config.stripe?.mode === 'live' ? 'live' : 'test',
-        }),
-      })
+    for (const activeBridge of bridgeCandidates) {
+      try {
+        const bridgeEndpoint = `${activeBridge.url.replace(/\/+$/, '')}/api/gateway-bridge/initiate`
+        console.log(
+          `[Setup Checkout] Routing setup fee payment through ${activeBridge.name} (${activeBridge.id}): ${bridgeEndpoint} for merchant ${merchant.refId}`
+        )
 
-      if (bridgeRes.ok) {
-        const bridgeData = (await bridgeRes.json()) as any
-        const sessionId = bridgeData.sessionId || bridgeData.data?.sessionId
-        const checkoutUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
+        const bridgeRes = await fetch(bridgeEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-gateway-bridge-secret': activeBridge.secret,
+          },
+          body: JSON.stringify({
+            merchantRefId: merchant.refId || String(merchant._id),
+            resellerId: merchant.resellerId || 'admin_root',
+            orderId: setupOrderId,
+            amount: totalAmountWithSurcharge,
+            currency: 'USD',
+            customerEmail: merchant.businessEmail,
+            customerName: merchant.legalName || merchant.fullName,
+            productName: `PGX Enterprise Software License & Merchant Onboarding Kit`,
+            successUrl,
+            cancelUrl,
+            mode: config.stripe?.mode === 'live' ? 'live' : 'test',
+          }),
+        })
 
-        // Persist pending setup fee transaction keyed by stripeSessionId so
-        // gateway-settle reliably identifies SETUP- payments even when the bridge
-        // normalizes Stripe metadata oid to ORD-XXXX.
-        if (sessionId) {
-          const setupCleanNum = setupOrderId.replace(/\D/g, '').slice(-4) || Date.now().toString().slice(-4)
-          try {
-            await Transaction.create({
-              transactionId: `TXN_SETUP_PEND_${Date.now().toString().slice(-4)}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-              resellerId: merchant.resellerId || 'admin_root',
-              merchantId: merchant._id,
-              merchantRefId: merchant.refId || String(merchant._id),
-              bridgeProfile: 'marketplace',
-              stripeSessionId: sessionId,
-              paymentRef: `pgx_${setupCleanNum}`,
-              orderId: setupOrderId,
-              currency: 'USD',
-              grossAmount: totalAmountWithSurcharge,
-              grossCents: Math.round(totalAmountWithSurcharge * 100),
-              platformFeeRate: 100,
-              platformFeeAmount: totalAmountWithSurcharge,
-              platformFeeCents: Math.round(totalAmountWithSurcharge * 100),
-              resellerFeeRate: 0,
-              resellerFeeAmount: 0,
-              resellerFeeCents: 0,
-              resellerProfitAmount: 0,
-              resellerProfitCents: 0,
-              merchantNetAmount: 0,
-              merchantNetCents: 0,
-              status: 'pending',
-              customerEmail: merchant.businessEmail,
-              metadata: {
-                type: 'setup_fee',
-                setupOrderId,
-              },
-            })
-          } catch (pendingErr: any) {
-            console.warn(`[Setup Checkout] Non-blocking pending setup transaction save notice: ${pendingErr.message}`)
+        if (bridgeRes.ok) {
+          const bridgeData = (await bridgeRes.json()) as any
+          const sessionId = bridgeData.sessionId || bridgeData.data?.sessionId
+          const checkoutUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
+
+          // Persist pending setup fee transaction keyed by stripeSessionId so
+          // gateway-settle reliably identifies SETUP- payments even when the bridge
+          // normalizes Stripe metadata oid to ORD-XXXX.
+          if (sessionId) {
+            const setupCleanNum = setupOrderId.replace(/\D/g, '').slice(-4) || Date.now().toString().slice(-4)
+            try {
+              await Transaction.create({
+                transactionId: `TXN_SETUP_PEND_${Date.now().toString().slice(-4)}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+                resellerId: merchant.resellerId || 'admin_root',
+                merchantId: merchant._id,
+                merchantRefId: merchant.refId || String(merchant._id),
+                bridgeProfile: activeBridge.id,
+                stripeSessionId: sessionId,
+                paymentRef: `pgx_${setupCleanNum}`,
+                orderId: setupOrderId,
+                currency: 'USD',
+                grossAmount: totalAmountWithSurcharge,
+                grossCents: Math.round(totalAmountWithSurcharge * 100),
+                platformFeeRate: 100,
+                platformFeeAmount: totalAmountWithSurcharge,
+                platformFeeCents: Math.round(totalAmountWithSurcharge * 100),
+                resellerFeeRate: 0,
+                resellerFeeAmount: 0,
+                resellerFeeCents: 0,
+                resellerProfitAmount: 0,
+                resellerProfitCents: 0,
+                merchantNetAmount: 0,
+                merchantNetCents: 0,
+                status: 'pending',
+                customerEmail: merchant.businessEmail,
+                metadata: {
+                  type: 'setup_fee',
+                  setupOrderId,
+                },
+              })
+            } catch (pendingErr: any) {
+              console.warn(`[Setup Checkout] Non-blocking pending setup transaction save notice: ${pendingErr.message}`)
+            }
           }
-        }
 
-        return res.status(200).json({
-          success: true,
-          checkoutUrl,
-          sessionId,
-          amount: totalAmountWithSurcharge,
-          baseAmount: rawSetupFee,
-          surcharge: stripeSurcharge,
-          mode: 'ecom_bridge',
-        })
-      } else {
-        const errText = await bridgeRes.text()
-        console.warn(`[Setup Checkout] E-Commerce Bridge error: ${bridgeRes.status} ${errText}`)
-        return res.status(bridgeRes.status).json({
-          success: false,
-          message: `E-Commerce payment bridge error: ${errText || bridgeRes.statusText}`,
-        })
+          return res.status(200).json({
+            success: true,
+            checkoutUrl,
+            sessionId,
+            amount: totalAmountWithSurcharge,
+            baseAmount: rawSetupFee,
+            surcharge: stripeSurcharge,
+            bridgeUsed: activeBridge.id,
+            mode: 'ecom_bridge',
+          })
+        } else {
+          const errText = await bridgeRes.text()
+          console.warn(`[Setup Checkout] Bridge ${activeBridge.id} returned ${bridgeRes.status}: ${errText}`)
+          lastErrorStatus = bridgeRes.status
+          lastErrorMessage = `E-Commerce payment bridge error: ${errText || bridgeRes.statusText}`
+        }
+      } catch (bridgeErr: any) {
+        console.error(`[Setup Checkout] Failed to reach Bridge ${activeBridge.id}: ${bridgeErr.message}`)
+        lastErrorStatus = 502
+        lastErrorMessage = `Failed to connect to E-Commerce payment bridge: ${bridgeErr.message}`
       }
-    } catch (bridgeErr: any) {
-      console.error(`[Setup Checkout] Failed to reach E-Commerce Bridge: ${bridgeErr.message}`)
-      return res.status(502).json({
-        success: false,
-        message: `Failed to connect to E-Commerce payment bridge: ${bridgeErr.message}`,
-      })
     }
+
+    return res.status(lastErrorStatus).json({
+      success: false,
+      message: lastErrorMessage,
+    })
   } catch (error) {
     next(error)
   }
@@ -1103,14 +1187,7 @@ export async function submitCryptoPayment(req: AuthRequest, res: Response, next:
     if (gitRepoUrl) merchant.gitRepoUrl = gitRepoUrl.trim()
 
     const config = await getOrCreateSystemConfig()
-    let rawSetupFee = config.setupFeePriceUSD || 999.0
-    if (rawSetupFee === 450) rawSetupFee = 999.0
-    if (merchant.offer?.setupFee) {
-      const parsed = parseFloat(String(merchant.offer.setupFee).replace(/[^0-9.]/g, ''))
-      if (!isNaN(parsed) && parsed > 0) {
-        rawSetupFee = parsed
-      }
-    }
+    const rawSetupFee = resolveMerchantSetupFeeUSD(merchant, config)
 
     const network = currency === 'USDC' ? 'Ethereum (ERC-20)' : 'Bitcoin Network'
 
@@ -1197,14 +1274,15 @@ export async function verifyCryptoPayment(req: AdminRequest, res: Response, next
     merchant.cryptoPayment.verifiedBy = req.admin?.email || 'super_admin'
     if (notes) merchant.cryptoPayment.notes = notes
 
-    let rawSetupFee = (merchant.cryptoPayment.amount && merchant.cryptoPayment.amount !== 450)
-      ? merchant.cryptoPayment.amount
-      : (config.setupFeePriceUSD || 999.0)
-    if (merchant.offer?.setupFee) {
-      const parsedOfferFee = parseFloat(String(merchant.offer.setupFee).replace(/[^0-9.]/g, ''))
-      if (!isNaN(parsedOfferFee) && parsedOfferFee > 0) {
-        rawSetupFee = parsedOfferFee
-      }
+    let rawSetupFee =
+      merchant.cryptoPayment.amount !== undefined &&
+      merchant.cryptoPayment.amount !== null &&
+      merchant.cryptoPayment.amount !== 450
+        ? merchant.cryptoPayment.amount
+        : (config.setupFeePriceUSD ?? 999.0)
+    const parsedOfferFee = parseSetupFeeUSD(merchant.offer?.setupFee)
+    if (parsedOfferFee !== undefined) {
+      rawSetupFee = parsedOfferFee
     }
     merchant.setupFeeAmount = rawSetupFee
     merchant.setupPaidAt = new Date()

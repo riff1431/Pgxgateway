@@ -28,6 +28,7 @@ import {
   sanitizeGatewayConfigs,
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
+import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 
 // Admin / Reseller / Super Admin Login
 export async function adminLogin(req: Request, res: Response, next: NextFunction) {
@@ -463,11 +464,22 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         acceptedAt: merchant.offer?.acceptedAt || ((offer.accepted || merchant.offer?.accepted) ? new Date() : undefined),
       }
 
-      // Automatically sync pending crypto payment amount with the new setup fee offer
-      if (merchant.cryptoPayment && merchant.cryptoPayment.status === 'pending') {
-        const parsedFee = parseFloat(String(merchant.offer.setupFee).replace(/[^0-9.]/g, ''))
-        if (!isNaN(parsedFee) && parsedFee > 0) {
-          merchant.cryptoPayment.amount = parsedFee
+      // Automatically sync pending crypto payment amount & waived ($0) setup status
+      const parsedSetupFee = parseSetupFeeUSD(merchant.offer.setupFee)
+      if (parsedSetupFee !== undefined) {
+        if (merchant.cryptoPayment && merchant.cryptoPayment.status === 'pending') {
+          merchant.cryptoPayment.amount = parsedSetupFee
+        }
+        if (parsedSetupFee === 0) {
+          merchant.setupFeeAmount = 0
+          if (
+            isNowAvailable &&
+            (merchant.offer.accepted || merchant.accountMode === 'live' || merchant.applicationStatus === 'approved') &&
+            isSetupPaymentPendingStatus(merchant.setupStatus)
+          ) {
+            merchant.setupStatus = 'paid_setup'
+            merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+          }
         }
       }
 
