@@ -90,6 +90,10 @@ export interface SerializedStripeRotatorCustomBridge {
 export interface SerializedStripeRotatorSettings {
   enabled: boolean
   failoverEnabled: boolean
+  alertsEnabled: boolean
+  healthMonitorEnabled: boolean
+  alertEmail: string
+  alertCooldownMinutes: number
   enabledBuiltInBridges: BuiltInStripeBridgeId[]
   builtInWeights: Record<BuiltInStripeBridgeId, number>
   builtInStatus: Record<
@@ -604,6 +608,13 @@ export function serializeStripeRotatorSettings(
   return {
     enabled,
     failoverEnabled,
+    alertsEnabled: rot?.alertsEnabled ?? true,
+    healthMonitorEnabled: rot?.healthMonitorEnabled ?? true,
+    alertEmail: String(rot?.alertEmail || '').trim() || 'Register@pgxgateway.com',
+    alertCooldownMinutes:
+      typeof rot?.alertCooldownMinutes === 'number' && !isNaN(rot.alertCooldownMinutes) && rot.alertCooldownMinutes >= 5
+        ? Math.min(1440, Math.round(rot.alertCooldownMinutes))
+        : 30,
     enabledBuiltInBridges,
     builtInWeights,
     builtInStatus,
@@ -710,6 +721,16 @@ export function applyStripeRotatorSettingsUpdate(
     nextCustom = parsed
   }
 
+  const nextAlertEmail =
+    typeof incoming.alertEmail === 'string'
+      ? incoming.alertEmail.trim().slice(0, 320)
+      : String(existing?.alertEmail || '').trim() || 'Register@pgxgateway.com'
+  const rawCooldown =
+    incoming.alertCooldownMinutes !== undefined
+      ? Number(incoming.alertCooldownMinutes)
+      : Number(existing?.alertCooldownMinutes ?? 30)
+  const nextCooldown = !isNaN(rawCooldown) && rawCooldown >= 5 ? Math.min(1440, Math.round(rawCooldown)) : 30
+
   return {
     config: {
       enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : curEnabled,
@@ -718,6 +739,16 @@ export function applyStripeRotatorSettingsUpdate(
       builtInWeights: nextWeights,
       customBridges: nextCustom,
       rrCursor: existing?.rrCursor ?? 0,
+      alertsEnabled:
+        typeof incoming.alertsEnabled === 'boolean'
+          ? incoming.alertsEnabled
+          : existing?.alertsEnabled ?? true,
+      healthMonitorEnabled:
+        typeof incoming.healthMonitorEnabled === 'boolean'
+          ? incoming.healthMonitorEnabled
+          : existing?.healthMonitorEnabled ?? true,
+      alertEmail: nextAlertEmail || 'Register@pgxgateway.com',
+      alertCooldownMinutes: nextCooldown,
     },
   }
 }

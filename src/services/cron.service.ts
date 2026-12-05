@@ -5,9 +5,11 @@ import { Merchant } from '../models/Merchant.js'
 import { emitToMerchant, WS_EVENTS } from './socket.service.js'
 import { reconcilePendingTransactions } from '../controllers/webhook.controller.js'
 import { runAutomatedNowPaymentsPayoutCycle } from './nowpayments.service.js'
+import { runProactiveStripeBridgeHealthCheck } from './bridgeAlert.service.js'
 
 let isCronRunning = false
 let isPendingReconcileRunning = false
+let isBridgeHealthCheckRunning = false
 
 export async function runDailyReserveAndHoldEvaluation() {
   const now = new Date()
@@ -104,6 +106,26 @@ export function initCronJobs() {
       isPendingReconcileRunning = false
     }
   })
+
+  // Proactive Stripe Bridge Health & Ban Monitor every 5 minutes
+  cron.schedule('*/5 * * * *', async () => {
+    if (isBridgeHealthCheckRunning) return
+    isBridgeHealthCheckRunning = true
+    try {
+      const summary = await runProactiveStripeBridgeHealthCheck()
+      if (summary.unhealthy > 0 || summary.alertsSent > 0) {
+        console.warn(
+          `[Cron Service] Stripe Bridge Health Monitor: checked=${summary.checked}, unhealthy=${summary.unhealthy}, alertsSent=${summary.alertsSent}`
+        )
+      }
+    } catch (error) {
+      console.error('[Cron Service] Error in Stripe Bridge Health Monitor:', error)
+    } finally {
+      isBridgeHealthCheckRunning = false
+    }
+  })
+
+  console.log('[Cron Service] Registered 5-Minute Proactive Stripe Bridge Health & Alert Monitor.')
 }
 
 export async function triggerManualSubscriptionCycle() {

@@ -26,6 +26,10 @@ import {
   buildRotatorInitiateUrl,
   getOrderedRotatorTargetsForCheckout,
 } from '../services/stripeRotator.service.js'
+import {
+  notifyStripeBridgeFailure,
+  notifyStripeBridgeHealthy,
+} from '../services/bridgeAlert.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 
 export interface BridgeCheckoutParams {
@@ -353,6 +357,13 @@ export async function executeBridgeCheckoutForMerchant(
 
     const attemptedIds: string[] = []
     const failureDetails: string[] = []
+    const failedTargets: Array<{
+      id: string
+      label: string
+      domain: string
+      errorMessage: string
+      httpStatus?: number
+    }> = []
     let routedTarget: (typeof targets)[number] | null = null
 
     for (const target of targets) {
@@ -397,7 +408,15 @@ export async function executeBridgeCheckoutForMerchant(
           console.warn(
             `[Checkout:Rotator#8] Bridge ${target.id} failed (${bridgeRes.status}): ${errText}`
           )
-          failureDetails.push(`${target.shortLabel}: HTTP ${bridgeRes.status} ${errText || bridgeRes.statusText}`)
+          const detail = `HTTP ${bridgeRes.status}: ${errText || bridgeRes.statusText}`
+          failureDetails.push(`${target.shortLabel}: ${detail}`)
+          failedTargets.push({
+            id: target.id,
+            label: target.shortLabel,
+            domain: target.domain,
+            errorMessage: detail,
+            httpStatus: bridgeRes.status,
+          })
           continue
         }
 
@@ -405,19 +424,51 @@ export async function executeBridgeCheckoutForMerchant(
         const candidateUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
         const candidateSessionId = bridgeData.sessionId || bridgeData.data?.sessionId
         if (!candidateUrl || !candidateSessionId) {
-          failureDetails.push(`${target.shortLabel}: Missing checkoutUrl/sessionId in bridge response`)
+          const detail = 'Missing checkoutUrl/sessionId in bridge response'
+          failureDetails.push(`${target.shortLabel}: ${detail}`)
+          failedTargets.push({
+            id: target.id,
+            label: target.shortLabel,
+            domain: target.domain,
+            errorMessage: detail,
+          })
           continue
         }
 
         checkoutUrl = candidateUrl
         rawSessionId = candidateSessionId
         routedTarget = target
+        void notifyStripeBridgeHealthy(target.id, target.shortLabel, target.domain)
         break
       } catch (bridgeErr: any) {
         console.warn(
           `[Checkout:Rotator#8] Failed to reach ${target.id} [${target.domain}]: ${bridgeErr.message}`
         )
-        failureDetails.push(`${target.shortLabel}: ${bridgeErr.message}`)
+        const detail = bridgeErr.message || 'Connection failed'
+        failureDetails.push(`${target.shortLabel}: ${detail}`)
+        failedTargets.push({
+          id: target.id,
+          label: target.shortLabel,
+          domain: target.domain,
+          errorMessage: detail,
+        })
+      }
+    }
+
+    if (failedTargets.length > 0) {
+      const allFailed = !routedTarget || !checkoutUrl
+      for (const ft of failedTargets) {
+        void notifyStripeBridgeFailure({
+          bridgeId: ft.id,
+          bridgeLabel: ft.label,
+          domain: ft.domain,
+          errorMessage: ft.errorMessage,
+          httpStatus: ft.httpStatus,
+          source: 'rotator_checkout',
+          merchantRefId: merchant.refId,
+          failoverSucceededTo: routedTarget ? `${routedTarget.shortLabel} (${routedTarget.domain})` : undefined,
+          allBridgesFailed: allFailed,
+        })
       }
     }
 
@@ -517,6 +568,15 @@ export async function executeBridgeCheckoutForMerchant(
       if (!bridgeRes.ok) {
         const errText = await bridgeRes.text()
         console.warn(`[Checkout] E-Commerce Bridge error: ${bridgeRes.status} ${errText}`)
+        void notifyStripeBridgeFailure({
+          bridgeId: String(activeBridge.id),
+          bridgeLabel: activeBridge.name,
+          domain: activeBridge.domain,
+          errorMessage: `HTTP ${bridgeRes.status}: ${errText || bridgeRes.statusText}`,
+          httpStatus: bridgeRes.status,
+          source: 'checkout',
+          merchantRefId: merchant.refId,
+        })
         return {
           ok: false,
           status: bridgeRes.status,
@@ -530,8 +590,17 @@ export async function executeBridgeCheckoutForMerchant(
       const bridgeData = (await bridgeRes.json()) as any
       checkoutUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
       rawSessionId = bridgeData.sessionId || bridgeData.data?.sessionId
+      void notifyStripeBridgeHealthy(String(activeBridge.id), activeBridge.name, activeBridge.domain)
     } catch (bridgeErr: any) {
       console.error(`[Checkout] Failed to reach E-Commerce Bridge: ${bridgeErr.message}`)
+      void notifyStripeBridgeFailure({
+        bridgeId: String(activeBridge.id),
+        bridgeLabel: activeBridge.name,
+        domain: activeBridge.domain,
+        errorMessage: bridgeErr.message || 'Connection failed',
+        source: 'checkout',
+        merchantRefId: merchant.refId,
+      })
       return {
         ok: false,
         status: 502,

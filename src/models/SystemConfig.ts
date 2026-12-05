@@ -61,6 +61,10 @@ export interface IStripeRotatorConfig {
   builtInWeights?: Record<string, number>
   customBridges: IStripeRotatorCustomBridge[]
   rrCursor?: number
+  alertsEnabled?: boolean
+  healthMonitorEnabled?: boolean
+  alertEmail?: string
+  alertCooldownMinutes?: number
 }
 
 export interface IWalletBridgeConfig {
@@ -284,6 +288,10 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
         default: [],
       },
       rrCursor: { type: Number, default: 0 },
+      alertsEnabled: { type: Boolean, default: true },
+      healthMonitorEnabled: { type: Boolean, default: true },
+      alertEmail: { type: String, default: 'Register@pgxgateway.com', trim: true },
+      alertCooldownMinutes: { type: Number, default: 30, min: 5, max: 1440 },
     },
     ecomBridges: {
       marketplace: createEcomBridgeStripeSchemaFields(),

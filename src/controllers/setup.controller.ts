@@ -29,6 +29,7 @@ import {
   checkStripeRotatorPoolHealth,
   serializeStripeRotatorSettings,
 } from '../services/stripeRotator.service.js'
+import { sendTestBridgeAlertEmail } from '../services/bridgeAlert.service.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
@@ -793,6 +794,30 @@ export async function testStripeRotatorPool(_req: AdminRequest, res: Response, _
     return res.status(500).json({
       success: false,
       message: error?.message || 'Failed to check Bridge #8 Stripe rotator pool health.',
+    })
+  }
+}
+
+export async function testStripeBridgeAlertEmail(req: AdminRequest, res: Response, _next: NextFunction) {
+  try {
+    const overrideEmail = typeof req.body?.alertEmail === 'string' ? req.body.alertEmail.trim() : undefined
+    const result = await sendTestBridgeAlertEmail(overrideEmail)
+    if (!result.success) {
+      return res.status(400).json({
+        success: false,
+        to: result.to,
+        message: result.error || 'Failed to send test alert email. Verify Mailgun credentials.',
+      })
+    }
+    return res.status(200).json({
+      success: true,
+      to: result.to,
+      message: `Test bridge alert email sent to ${result.to}.`,
+    })
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to dispatch test alert email.',
     })
   }
 }
