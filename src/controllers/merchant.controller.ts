@@ -501,9 +501,25 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
       }
     }
 
+    const rawLimit = Number(req.query.limit)
+    const rowLimit = !isNaN(rawLimit) && rawLimit > 0 ? Math.min(5000, Math.floor(rawLimit)) : 2000
+
     const transactions = await Transaction.find({ merchantRefId: merchant.refId })
       .sort({ createdAt: -1 })
-      .limit(100)
+      .limit(rowLimit)
+      .lean()
+
+    const needFullMetricsQuery = transactions.length >= rowLimit
+    const [metricSourceTxns, totalCount] = needFullMetricsQuery
+      ? await Promise.all([
+          Transaction.find({ merchantRefId: merchant.refId, status: 'succeeded' })
+            .select(
+              'status grossAmount resellerFeeAmount platformFeeAmount merchantNetAmount rollingReserveAmount settlementStatus rollingReserveStatus'
+            )
+            .lean(),
+          Transaction.countDocuments({ merchantRefId: merchant.refId }),
+        ])
+      : [transactions, transactions.length]
 
     let totalGross = 0
     let totalNet = 0
@@ -511,12 +527,12 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
     let availableBalance = 0
     let rollingReserveBalance = 0
 
-    transactions.forEach((t) => {
+    metricSourceTxns.forEach((t) => {
       if (t.status === 'succeeded') {
         const gross = t.grossAmount || 0
         const fee = t.resellerFeeAmount || t.platformFeeAmount || 0
         const reserve = t.rollingReserveAmount || 0
-        // Net settlement held for 14-day maturity (gross minus processing fee minus rolling reserve)
+        // Net settlement held for maturity (gross minus processing fee minus rolling reserve)
         const netSettlement = Math.max(0, gross - fee - reserve)
 
         totalGross += gross
@@ -560,7 +576,7 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
         availableBalance: parseFloat(netAvailable.toFixed(2)),
         rollingReserveBalance: parseFloat(rollingReserveBalance.toFixed(2)),
         totalDeposited: parseFloat(totalDeposited.toFixed(2)),
-        totalCount: transactions.length,
+        totalCount,
       },
       terms: {
         holdDays: resolvedTerms.holdDays,
