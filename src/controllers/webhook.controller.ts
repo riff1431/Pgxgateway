@@ -18,6 +18,11 @@ import {
   verifyTimingSafeSecret,
   verifyWalletBridgePaymentStatus,
 } from '../services/walletBridge.service.js'
+import {
+  authenticateGatewayBridgeWebhook,
+  buildRotatorStatusUrl,
+  findRotatorBridgeTargetById,
+} from '../services/stripeRotator.service.js'
 import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
@@ -467,52 +472,78 @@ async function dispatchMerchantWebhook(merchant: any, txn: any, rawOrderId: stri
 }
 
 /**
- * Authenticated config pull endpoint for e-commerce bridge microservices (Bridge #1, #2, #7).
+ * Authenticated config pull endpoint for e-commerce bridge microservices (Bridge #1, #2, #7 & custom Bridge #8 pool members).
  * Allows bridge-service containers to pull DB-managed Stripe keys without redeploying env vars.
  */
 export async function getBridgeStripeConfig(req: Request, res: Response): Promise<void> {
   const bridgeProfile = String(req.params.bridgeProfile || '').trim().toLowerCase()
-  if (bridgeProfile !== 'marketplace' && bridgeProfile !== 'leads' && bridgeProfile !== 'zenvora') {
-    res.status(400).json({ success: false, error: 'Invalid bridge profile' })
-    return
-  }
-
   const secretHeader =
     (req.headers['x-gateway-bridge-secret'] as string) ||
     (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')
       ? req.headers.authorization.slice(7)
       : '')
   const incomingSecret = (secretHeader || '').trim()
-  const expectedSecret = (
-    config.bridges?.[bridgeProfile]?.secret ||
-    (bridgeProfile === 'marketplace' ? config.ecomBridge?.secret : '') ||
-    ''
-  ).trim()
 
-  if (!expectedSecret || !verifyTimingSafeSecret(incomingSecret, expectedSecret)) {
+  const sysCfg = await SystemConfig.findOne().select('ecomBridges stripeRotator').lean()
+
+  if (bridgeProfile === 'marketplace' || bridgeProfile === 'leads' || bridgeProfile === 'zenvora') {
+    const expectedSecret = (
+      config.bridges?.[bridgeProfile]?.secret ||
+      (bridgeProfile === 'marketplace' ? config.ecomBridge?.secret : '') ||
+      ''
+    ).trim()
+
+    if (!expectedSecret || !verifyTimingSafeSecret(incomingSecret, expectedSecret)) {
+      res.status(401).json({ success: false, error: 'Unauthorized: Invalid or missing gateway bridge secret' })
+      return
+    }
+
+    const entry = sysCfg?.ecomBridges?.[bridgeProfile]
+
+    res.status(200).json({
+      success: true,
+      bridgeProfile,
+      stripe: {
+        testPublishableKey: entry?.testPublishableKey || '',
+        testSecretKey: entry?.testSecretKey || '',
+        testWebhookSecret: entry?.testWebhookSecret || '',
+        livePublishableKey: entry?.livePublishableKey || '',
+        liveSecretKey: entry?.liveSecretKey || '',
+        liveWebhookSecret: entry?.liveWebhookSecret || '',
+      },
+    })
+    return
+  }
+
+  const customBridge = (sysCfg?.stripeRotator?.customBridges || []).find(
+    (c) => String(c.id || '').trim().toLowerCase() === bridgeProfile
+  )
+  if (!customBridge) {
+    res.status(400).json({ success: false, error: 'Invalid bridge profile' })
+    return
+  }
+  if (!customBridge.secret?.trim() || !verifyTimingSafeSecret(incomingSecret, customBridge.secret.trim())) {
     res.status(401).json({ success: false, error: 'Unauthorized: Invalid or missing gateway bridge secret' })
     return
   }
 
-  const sysCfg = await SystemConfig.findOne().select('ecomBridges').lean()
-  const entry = sysCfg?.ecomBridges?.[bridgeProfile]
-
   res.status(200).json({
     success: true,
-    bridgeProfile,
+    bridgeProfile: customBridge.id,
     stripe: {
-      testPublishableKey: entry?.testPublishableKey || '',
-      testSecretKey: entry?.testSecretKey || '',
-      testWebhookSecret: entry?.testWebhookSecret || '',
-      livePublishableKey: entry?.livePublishableKey || '',
-      liveSecretKey: entry?.liveSecretKey || '',
-      liveWebhookSecret: entry?.liveWebhookSecret || '',
+      testPublishableKey: customBridge.testPublishableKey || '',
+      testSecretKey: customBridge.testSecretKey || '',
+      testWebhookSecret: customBridge.testWebhookSecret || '',
+      livePublishableKey: customBridge.livePublishableKey || '',
+      liveSecretKey: customBridge.liveSecretKey || '',
+      liveWebhookSecret: customBridge.liveWebhookSecret || '',
     },
   })
 }
 
 /**
- * Handles verified server-to-server settlement webhooks from PGX Digital E-Commerce (pgxdigital.shop).
+ * Handles verified server-to-server settlement webhooks from PGX Digital E-Commerce bridges
+ * (Built-in #1, #2, #7 and dynamic Bridge #8 custom Stripe bridges).
  * Credits the merchant's MongoDB ledger and executes multi-tenant fee distributions.
  */
 export async function handleGatewaySettlementWebhook(req: Request, res: Response): Promise<void> {
@@ -523,35 +554,17 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
       : '')
 
   const incomingSecret = (secretHeader || '').trim()
-  const allowedSecrets = [
-    config.bridges?.marketplace?.secret?.trim(),
-    config.bridges?.leads?.secret?.trim(),
-    config.bridges?.zenvora?.secret?.trim(),
-    config.ecomBridge?.secret?.trim(),
-  ].filter(Boolean) as string[]
+  const sysCfgForAuth = await SystemConfig.findOne().select('stripeRotator').lean()
+  const auth = authenticateGatewayBridgeWebhook(incomingSecret, req.body?.bridgeProfile, sysCfgForAuth)
 
-  if (!incomingSecret || !allowedSecrets.includes(incomingSecret)) {
+  if (!auth.authorized) {
     res.status(401).json({ error: 'Unauthorized: Invalid or missing gateway bridge secret' })
     return
   }
 
-  // Detect bridgeProfile (prefer unique secret match; fall back to explicit body bridgeProfile when secrets overlap)
-  const secretMatchedBridges = (['zenvora', 'leads', 'marketplace'] as const).filter(
-    (b) => config.bridges?.[b]?.secret?.trim() && incomingSecret === config.bridges[b].secret.trim()
-  )
-  let detectedBridge: BridgeProfile = 'marketplace'
-  if (secretMatchedBridges.length === 1) {
-    detectedBridge = secretMatchedBridges[0]
-  } else if (
-    req.body.bridgeProfile === 'zenvora' ||
-    req.body.bridgeProfile === 'leads' ||
-    req.body.bridgeProfile === 'marketplace' ||
-    req.body.bridgeProfile === '1pay'
-  ) {
-    detectedBridge = req.body.bridgeProfile
-  } else if (secretMatchedBridges.length > 0) {
-    detectedBridge = secretMatchedBridges[0]
-  }
+  const detectedBridge: BridgeProfile = auth.detectedBridge
+  const settledProcessorId = auth.settledProcessorId
+  const settledProcessorLabel = auth.settledProcessorLabel
 
   const {
     status: incomingStatus = 'succeeded',
@@ -587,6 +600,8 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
       cloakedProductName,
       realProductName,
       bridgeProfile: detectedBridge,
+      settledProcessorId,
+      settledProcessorLabel,
       failureReason,
       declineCode,
       metadata,
@@ -614,6 +629,8 @@ export async function handleGatewaySettlementWebhook(req: Request, res: Response
     cloakedProductName,
     realProductName,
     detectedBridge,
+    settledProcessorId,
+    settledProcessorLabel,
     metadata,
   })
 
@@ -626,6 +643,9 @@ function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: 
   }
   if (bridgeProfile === 'leads') {
     return { cloakedSku: 'B2B Leads Package', settlementChannel: 'pgx_leads_ecom' }
+  }
+  if (bridgeProfile === 'rotator') {
+    return { cloakedSku: 'B2B Intelligence Package', settlementChannel: 'pgx_stripe_rotator' }
   }
   if (bridgeProfile === '1pay') {
     return { cloakedSku: 'Card-to-Crypto Checkout', settlementChannel: 'onepay_card_to_crypto' }
@@ -655,6 +675,8 @@ interface SettleGatewayTransactionParams {
   cloakedProductName?: string
   realProductName?: string
   detectedBridge?: BridgeProfile
+  settledProcessorId?: string
+  settledProcessorLabel?: string
   metadata?: Record<string, unknown>
 }
 
@@ -674,6 +696,8 @@ async function settleGatewayTransaction(
     cloakedProductName,
     realProductName,
     detectedBridge,
+    settledProcessorId,
+    settledProcessorLabel,
     metadata = {},
   } = params
 
@@ -830,10 +854,22 @@ async function settleGatewayTransaction(
 
   const grossCents = Math.round(grossAmount * 100)
   const isUltimate = existingTxn?.bridgeProfile === 'ultimate'
+  const isRotator = existingTxn?.bridgeProfile === 'rotator' || detectedBridge === 'rotator'
   const activeBridgeProfile: BridgeProfile = isUltimate
     ? 'ultimate'
-    : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
-  const settledProcessor = detectedBridge || activeBridgeProfile
+    : isRotator
+      ? 'rotator'
+      : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
+  const settledProcessor =
+    settledProcessorId ||
+    (isRotator ? String(existingTxn?.metadata?.routedBridge || '') : '') ||
+    detectedBridge ||
+    activeBridgeProfile
+  const resolvedSettledProcessorLabel =
+    settledProcessorLabel ||
+    (typeof existingTxn?.metadata?.routedBridgeLabel === 'string'
+      ? existingTxn.metadata.routedBridgeLabel
+      : undefined)
   const presentation = resolveBridgePresentation(activeBridgeProfile)
 
   // Per-gateway settlement terms (supports independent % + flat cents, hold days, and reserve per bridge)
@@ -884,6 +920,7 @@ async function settleGatewayTransaction(
       ...(existingTxn.metadata || {}),
       ...metadata,
       settledProcessor,
+      ...(resolvedSettledProcessorLabel ? { settledProcessorLabel: resolvedSettledProcessorLabel } : {}),
       fixedFeeCents,
       settlement_channel: presentation.settlementChannel,
     }
@@ -980,6 +1017,7 @@ async function settleGatewayTransaction(
         metadata: {
           ...metadata,
           settledProcessor,
+          ...(resolvedSettledProcessorLabel ? { settledProcessorLabel: resolvedSettledProcessorLabel } : {}),
           fixedFeeCents,
           settlement_channel: presentation.settlementChannel,
         },
@@ -1560,6 +1598,8 @@ export async function markTransactionFailed(params: {
   cloakedProductName?: string
   realProductName?: string
   bridgeProfile?: BridgeProfile
+  settledProcessorId?: string
+  settledProcessorLabel?: string
   failureReason?: string
   declineCode?: string
   metadata?: Record<string, unknown>
@@ -1608,7 +1648,19 @@ export async function markTransactionFailed(params: {
 
   const resolvedReason = params.failureReason || 'Payment declined or blocked by Stripe'
   const resolvedCode = params.declineCode || 'payment_failed'
-  const activeBridgeProfile = params.bridgeProfile || existingTxn?.bridgeProfile || merchant?.assignedBridge || 'marketplace'
+  const preserveRotator = existingTxn?.bridgeProfile === 'rotator' || params.bridgeProfile === 'rotator'
+  const activeBridgeProfile: BridgeProfile = preserveRotator
+    ? 'rotator'
+    : params.bridgeProfile || existingTxn?.bridgeProfile || merchant?.assignedBridge || 'marketplace'
+  const resolvedSettledProc =
+    params.settledProcessorId ||
+    (typeof existingTxn?.metadata?.routedBridge === 'string' ? existingTxn.metadata.routedBridge : undefined) ||
+    (params.bridgeProfile && params.bridgeProfile !== 'rotator' ? params.bridgeProfile : undefined)
+  const resolvedSettledProcLabel =
+    params.settledProcessorLabel ||
+    (typeof existingTxn?.metadata?.routedBridgeLabel === 'string'
+      ? existingTxn.metadata.routedBridgeLabel
+      : undefined)
 
   let transaction: any = existingTxn
 
@@ -1642,6 +1694,8 @@ export async function markTransactionFailed(params: {
     existingTxn.metadata = {
       ...(existingTxn.metadata || {}),
       ...(params.metadata || {}),
+      ...(resolvedSettledProc ? { settledProcessor: resolvedSettledProc } : {}),
+      ...(resolvedSettledProcLabel ? { settledProcessorLabel: resolvedSettledProcLabel } : {}),
       failureReason: resolvedReason,
       declineCode: resolvedCode,
       failedAt: new Date().toISOString(),
@@ -1690,6 +1744,8 @@ export async function markTransactionFailed(params: {
       cloakedProductName: params.cloakedProductName,
       metadata: {
         ...(params.metadata || {}),
+        ...(resolvedSettledProc ? { settledProcessor: resolvedSettledProc } : {}),
+        ...(resolvedSettledProcLabel ? { settledProcessorLabel: resolvedSettledProcLabel } : {}),
         failureReason: resolvedReason,
         declineCode: resolvedCode,
         failedAt: new Date().toISOString(),
@@ -1763,7 +1819,7 @@ export async function reconcilePendingTransactions(
     .limit(options?.limit || 50)
 
   const sysCfgForReconcile = pendingTxns.length > 0
-    ? await SystemConfig.findOne().select('ecomBridges').lean()
+    ? await SystemConfig.findOne().select('ecomBridges stripeRotator').lean()
     : null
 
   let checked = 0
@@ -1947,6 +2003,14 @@ export async function reconcilePendingTransactions(
       continue
     }
 
+    const isRotatorTxn = txn.bridgeProfile === 'rotator'
+    const rotatorSubId = isRotatorTxn
+      ? String(txn.metadata?.routedBridge || txn.metadata?.settledProcessor || '').trim().toLowerCase()
+      : ''
+    const rotatorTarget = isRotatorTxn
+      ? findRotatorBridgeTargetById(rotatorSubId, sysCfgForReconcile)
+      : null
+
     const bridgeKey =
       txn.bridgeProfile === 'zenvora'
         ? 'zenvora'
@@ -1954,8 +2018,8 @@ export async function reconcilePendingTransactions(
           ? 'leads'
           : 'marketplace'
     const bridgeCfg = config.bridges?.[bridgeKey] || config.ecomBridge
-    const bridgeUrl = bridgeCfg?.url?.replace(/\/+$/, '')
-    const bridgeSecret = bridgeCfg?.secret?.trim()
+    const bridgeUrl = isRotatorTxn ? rotatorTarget?.url?.replace(/\/+$/, '') : bridgeCfg?.url?.replace(/\/+$/, '')
+    const bridgeSecret = isRotatorTxn ? rotatorTarget?.secret?.trim() : bridgeCfg?.secret?.trim()
 
     if (!bridgeUrl || !bridgeSecret) continue
 
@@ -1964,12 +2028,15 @@ export async function reconcilePendingTransactions(
         .replace(/\/api\/gateway-bridge\/initiate$/i, '')
         .replace(/\/initiate$/i, '')
         .replace(/\/+$/, '')
-      const statusUrl =
-        bridgeKey === 'leads' || bridgeKey === 'zenvora'
+      const statusUrl = isRotatorTxn && rotatorTarget
+        ? buildRotatorStatusUrl(rotatorTarget, txn.stripeSessionId)
+        : bridgeKey === 'leads' || bridgeKey === 'zenvora'
           ? `${cleanBase.replace(/\/api\/gateway-bridge$/i, '')}/api/gateway-bridge/session-status/${encodeURIComponent(txn.stripeSessionId)}`
           : `${cleanBase}/session-status/${encodeURIComponent(txn.stripeSessionId)}`
       const isTestSession = String(txn.stripeSessionId || '').startsWith('cs_test_')
-      const dbStripeEntry = sysCfgForReconcile?.ecomBridges?.[bridgeKey]
+      const dbStripeEntry = isRotatorTxn
+        ? rotatorTarget?.dbStripeKeys
+        : sysCfgForReconcile?.ecomBridges?.[bridgeKey]
       const dbStripeKey = (isTestSession ? dbStripeEntry?.testSecretKey : dbStripeEntry?.liveSecretKey)?.trim()
 
       const resp = await fetch(statusUrl, {
@@ -2007,7 +2074,9 @@ export async function reconcilePendingTransactions(
           currency: data.currency || txn.currency || 'USD',
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          detectedBridge: bridgeKey,
+          detectedBridge: isRotatorTxn ? 'rotator' : bridgeKey,
+          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || 'rotator') : bridgeKey,
+          settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           metadata: { reconciled: true },
         })
         settledCount++
@@ -2047,7 +2116,9 @@ export async function reconcilePendingTransactions(
           currency: txn.currency,
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          bridgeProfile: bridgeKey,
+          bridgeProfile: isRotatorTxn ? 'rotator' : bridgeKey,
+          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || 'rotator') : bridgeKey,
+          settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           failureReason: data.failureReason || fallbackReason,
           declineCode: data.declineCode || fallbackCode,
         })

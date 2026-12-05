@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
@@ -12,6 +12,7 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'card2crypto',
   'ultimate',
   'zenvora',
+  'rotator',
 ] as const
 
 export interface IEcomBridgeStripeCredentials {
@@ -35,6 +36,31 @@ export interface IUltimateGatewayConfig {
   maxPaygateFeePercent: number
   includeCard2CryptoFallback: boolean
   enabledSubBridges: string[]
+}
+
+export interface IStripeRotatorCustomBridge {
+  id: string
+  name: string
+  domain: string
+  url: string
+  secret: string
+  enabled: boolean
+  weight: number
+  testPublishableKey?: string
+  testSecretKey?: string
+  testWebhookSecret?: string
+  livePublishableKey?: string
+  liveSecretKey?: string
+  liveWebhookSecret?: string
+}
+
+export interface IStripeRotatorConfig {
+  enabled: boolean
+  failoverEnabled: boolean
+  enabledBuiltInBridges: string[]
+  builtInWeights?: Record<string, number>
+  customBridges: IStripeRotatorCustomBridge[]
+  rrCursor?: number
 }
 
 export interface IWalletBridgeConfig {
@@ -83,6 +109,7 @@ export interface ISystemConfig extends Document {
   paygate?: IWalletBridgeConfig
   card2crypto?: IWalletBridgeConfig
   ultimate?: IUltimateGatewayConfig
+  stripeRotator?: IStripeRotatorConfig
   ecomBridges?: IEcomBridgesStripeConfig
   nowPayments?: {
     apiKey: string
@@ -224,6 +251,39 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       maxPaygateFeePercent: { type: Number, default: 3, min: 1, max: 10 },
       includeCard2CryptoFallback: { type: Boolean, default: true },
       enabledSubBridges: { type: [String], default: ['1pay', 'paygate', 'card2crypto'] },
+    },
+    stripeRotator: {
+      enabled: { type: Boolean, default: true },
+      failoverEnabled: { type: Boolean, default: true },
+      enabledBuiltInBridges: { type: [String], default: ['leads', 'zenvora'] },
+      builtInWeights: {
+        type: Schema.Types.Mixed,
+        default: { marketplace: 1, leads: 1, zenvora: 1 },
+      },
+      customBridges: {
+        type: [
+          new Schema(
+            {
+              id: { type: String, required: true, trim: true, lowercase: true },
+              name: { type: String, required: true, trim: true },
+              domain: { type: String, default: '', trim: true },
+              url: { type: String, required: true, trim: true },
+              secret: { type: String, required: true, trim: true },
+              enabled: { type: Boolean, default: true },
+              weight: { type: Number, default: 1, min: 1, max: 10 },
+              testPublishableKey: { type: String, default: '', trim: true },
+              testSecretKey: { type: String, default: '', trim: true },
+              testWebhookSecret: { type: String, default: '', trim: true },
+              livePublishableKey: { type: String, default: '', trim: true },
+              liveSecretKey: { type: String, default: '', trim: true },
+              liveWebhookSecret: { type: String, default: '', trim: true },
+            },
+            { _id: false }
+          ),
+        ],
+        default: [],
+      },
+      rrCursor: { type: Number, default: 0 },
     },
     ecomBridges: {
       marketplace: createEcomBridgeStripeSchemaFields(),

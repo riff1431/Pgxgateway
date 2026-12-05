@@ -22,6 +22,10 @@ import {
   getUltimateDbConfig,
   resolveUltimateUpstreamRail,
 } from '../services/ultimateCheckout.service.js'
+import {
+  buildRotatorInitiateUrl,
+  getOrderedRotatorTargetsForCheckout,
+} from '../services/stripeRotator.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 
 export interface BridgeCheckoutParams {
@@ -323,6 +327,120 @@ export async function executeBridgeCheckoutForMerchant(
           message: `Card-to-Crypto processor error: ${onePayErr.message}`,
         },
       }
+    }
+  } else if (assignedBridgeKey === 'rotator') {
+    const { enabled: rotatorEnabled, targets } = await getOrderedRotatorTargetsForCheckout()
+    if (!rotatorEnabled) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          success: false,
+          message: 'PGX Stripe Rotator (Bridge #8) is currently disabled in Platform Settings.',
+        },
+      }
+    }
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          success: false,
+          message: 'No active Stripe bridges are configured in the Bridge #8 rotation pool.',
+        },
+      }
+    }
+
+    const attemptedIds: string[] = []
+    const failureDetails: string[] = []
+    let routedTarget: (typeof targets)[number] | null = null
+
+    for (const target of targets) {
+      attemptedIds.push(target.id)
+      const bridgeEndpoint = buildRotatorInitiateUrl(target)
+      const candidateKey =
+        effectiveMode === 'test'
+          ? target.dbStripeKeys?.testSecretKey
+          : target.dbStripeKeys?.liveSecretKey
+      const dbStripeSecretKey =
+        typeof candidateKey === 'string' && candidateKey.trim() ? candidateKey.trim() : undefined
+
+      try {
+        console.log(
+          `[Checkout:Rotator#8] Attempt ${attemptedIds.length}/${targets.length} via ${target.shortLabel} [${target.domain}]: ${bridgeEndpoint} for merchant ${merchant.refId}`
+        )
+
+        const bridgeRes = await fetch(bridgeEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-gateway-bridge-secret': target.secret,
+          },
+          body: JSON.stringify({
+            merchantRefId: merchant.refId,
+            resellerId,
+            orderId: `ORD-${cleanOrderNum}`,
+            amount: numericAmount,
+            currency,
+            customerEmail: params.customerEmail,
+            productName: cleanProductName,
+            successUrl: params.successUrl,
+            cancelUrl: params.cancelUrl,
+            mode: effectiveMode,
+            ...(dbStripeSecretKey ? { stripeSecretKey: dbStripeSecretKey } : {}),
+          }),
+          signal: AbortSignal.timeout(15000),
+        })
+
+        if (!bridgeRes.ok) {
+          const errText = await bridgeRes.text()
+          console.warn(
+            `[Checkout:Rotator#8] Bridge ${target.id} failed (${bridgeRes.status}): ${errText}`
+          )
+          failureDetails.push(`${target.shortLabel}: HTTP ${bridgeRes.status} ${errText || bridgeRes.statusText}`)
+          continue
+        }
+
+        const bridgeData = (await bridgeRes.json()) as any
+        const candidateUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
+        const candidateSessionId = bridgeData.sessionId || bridgeData.data?.sessionId
+        if (!candidateUrl || !candidateSessionId) {
+          failureDetails.push(`${target.shortLabel}: Missing checkoutUrl/sessionId in bridge response`)
+          continue
+        }
+
+        checkoutUrl = candidateUrl
+        rawSessionId = candidateSessionId
+        routedTarget = target
+        break
+      } catch (bridgeErr: any) {
+        console.warn(
+          `[Checkout:Rotator#8] Failed to reach ${target.id} [${target.domain}]: ${bridgeErr.message}`
+        )
+        failureDetails.push(`${target.shortLabel}: ${bridgeErr.message}`)
+      }
+    }
+
+    if (!routedTarget || !checkoutUrl) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          success: false,
+          message: `All active Stripe bridges in Bridge #8 rotation pool failed (${failureDetails.join(' | ')})`,
+        },
+      }
+    }
+
+    extraTxnMeta = {
+      processor: 'rotator',
+      routedBridge: routedTarget.id,
+      routedBridgeLabel: routedTarget.shortLabel,
+      routedBridgeDomain: routedTarget.domain,
+      settledProcessor: routedTarget.id,
+      settledProcessorLabel: routedTarget.shortLabel,
+      rotatorAttempts: attemptedIds,
+      rotatorFailoverUsed: attemptedIds.length > 1,
     }
   } else {
     const ecomBridges = config.bridges as Partial<

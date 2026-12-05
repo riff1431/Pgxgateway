@@ -11,6 +11,7 @@ import {
   updateAdminIntegrationStatus,
   testStripeConnection,
   testWalletBridgeConnection,
+  testStripeRotatorPool,
   submitCryptoPayment,
   verifyCryptoPayment,
 } from '../controllers/setup.controller.js'
@@ -34,6 +35,7 @@ router.get('/admin/settings', adminProtect, superAdminOnly, getPlatformSettings)
 router.patch('/admin/settings', adminProtect, superAdminOnly, updatePlatformSettings)
 router.post('/admin/test-stripe', adminProtect, superAdminOnly, testStripeConnection)
 router.get('/admin/wallet-bridge/:provider/providers', adminProtect, superAdminOnly, testWalletBridgeConnection)
+router.get('/admin/stripe-rotator/health', adminProtect, superAdminOnly, testStripeRotatorPool)
 router.get('/admin/desk', adminProtect, superAdminOnly, getAdminIntegrations)
 router.patch('/admin/desk/:merchantId', adminProtect, superAdminOnly, updateAdminIntegrationStatus)
 router.post('/admin/verify-crypto/:merchantId', adminProtect, superAdminOnly, verifyCryptoPayment)

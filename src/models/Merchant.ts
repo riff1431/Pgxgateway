@@ -20,6 +20,7 @@ export interface IMerchantGatewayConfigs {
   card2crypto?: IMerchantGatewayRule
   ultimate?: IMerchantGatewayRule
   zenvora?: IMerchantGatewayRule
+  rotator?: IMerchantGatewayRule
 }
 
 export interface IMerchant extends Document {
@@ -104,7 +105,7 @@ export interface IMerchant extends Document {
   refId?: string
   resellerId?: string
   role?: 'sub_merchant' | 'reseller' | 'super_admin'
-  assignedBridge?: 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora'
+  assignedBridge?: 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator'
   gatewayConfigs?: IMerchantGatewayConfigs
   apiKey?: string
   webhookUrl?: string
@@ -400,7 +401,7 @@ const MerchantSchema = new Schema<IMerchant>(
     },
     assignedBridge: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora'],
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator'],
       default: 'marketplace',
       index: true,
     },
@@ -412,6 +413,7 @@ const MerchantSchema = new Schema<IMerchant>(
       card2crypto: gatewayRuleSchemaDefinition,
       ultimate: gatewayRuleSchemaDefinition,
       zenvora: gatewayRuleSchemaDefinition,
+      rotator: gatewayRuleSchemaDefinition,
     },
     apiKey: {
       type: String,

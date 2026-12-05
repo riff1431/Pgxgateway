@@ -24,6 +24,11 @@ import {
   normalizeBaseUrl,
   sanitizeProviderIds,
 } from '../services/walletBridge.service.js'
+import {
+  applyStripeRotatorSettingsUpdate,
+  checkStripeRotatorPoolHealth,
+  serializeStripeRotatorSettings,
+} from '../services/stripeRotator.service.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
@@ -56,7 +61,11 @@ function resolveSetupBridgeCandidates(merchant: { assignedBridge?: BridgeProfile
 
   const orderedKeys: EcomBridgeKey[] = []
   if (isEcomKey(envPreferred)) orderedKeys.push(envPreferred)
-  if (isEcomKey(merchant.assignedBridge) && !orderedKeys.includes(merchant.assignedBridge)) {
+  if (merchant.assignedBridge === 'rotator') {
+    for (const k of ['leads', 'zenvora'] as const) {
+      if (!orderedKeys.includes(k)) orderedKeys.push(k)
+    }
+  } else if (isEcomKey(merchant.assignedBridge) && !orderedKeys.includes(merchant.assignedBridge)) {
     orderedKeys.push(merchant.assignedBridge)
   }
   for (const k of ['marketplace', 'leads', 'zenvora'] as const) {
@@ -360,6 +369,7 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
+        stripeRotator: serializeStripeRotatorSettings(config),
         ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
@@ -614,6 +624,20 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       config.markModified('ultimate')
     }
 
+    if (req.body.stripeRotator && typeof req.body.stripeRotator === 'object') {
+      const rotatorUpdate = applyStripeRotatorSettingsUpdate(
+        config.stripeRotator,
+        req.body.stripeRotator as Record<string, unknown>
+      )
+      if (rotatorUpdate.error) {
+        return res.status(400).json({ success: false, message: rotatorUpdate.error })
+      }
+      if (rotatorUpdate.config) {
+        config.stripeRotator = rotatorUpdate.config
+        config.markModified('stripeRotator')
+      }
+    }
+
     if (req.body.ecomBridges && typeof req.body.ecomBridges === 'object') {
       const incBridges = req.body.ecomBridges as Record<string, unknown>
       if (!config.ecomBridges) {
@@ -676,6 +700,7 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
         paygate: serializeWalletBridgeSettings('paygate', config.paygate),
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
+        stripeRotator: serializeStripeRotatorSettings(config),
         ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
@@ -750,6 +775,24 @@ export async function testWalletBridgeConnection(req: AdminRequest, res: Respons
     return res.status(500).json({
       success: false,
       message: error?.message || 'Failed to inspect upstream providers.',
+    })
+  }
+}
+
+// ----------------------------------------------------
+// 1.3 SUPER ADMIN: Check Bridge #8 Stripe Rotator Pool Health
+// ----------------------------------------------------
+export async function testStripeRotatorPool(_req: AdminRequest, res: Response, _next: NextFunction) {
+  try {
+    const health = await checkStripeRotatorPoolHealth()
+    return res.status(200).json({
+      success: true,
+      ...health,
+    })
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to check Bridge #8 Stripe rotator pool health.',
     })
   }
 }
