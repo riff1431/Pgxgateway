@@ -117,6 +117,7 @@ export interface IMerchant extends Document {
     pendingPayout: number
   }
   avatarUrl?: string
+  hideOfferAndLedger?: boolean
   currentStep: number
   applicationStatus: 'draft' | 'under_review' | 'approved' | 'rejected'
 
@@ -483,6 +484,7 @@ const MerchantSchema = new Schema<IMerchant>(
     },
 
     // Processing Offer details
+    hideOfferAndLedger: { type: Boolean, default: false },
     offer: {
       rate: { type: String, default: '' },
       volume: { type: String, default: '' },

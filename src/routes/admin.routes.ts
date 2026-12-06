@@ -36,6 +36,7 @@ import {
   triggerAdminSubscriptionCycle,
   chargeMerchantSubscriptionDirect,
   updateMerchantBridge,
+  updateMerchantVisibility,
   updateResellerDefaultBridge,
 } from '../controllers/admin.controller.js'
 import { adminProtect, superAdminOnly, platformAdminOnly } from '../middleware/admin.middleware.js'
@@ -60,6 +61,7 @@ router.get('/applications/:id', getApplicationById)
 router.patch('/applications/:id/review', reviewApplication)
 router.patch('/applications/:id/bridge', platformAdminOnly, updateMerchantBridge)
 router.put('/applications/:id/bridge', platformAdminOnly, updateMerchantBridge)
+router.patch('/applications/:id/visibility', platformAdminOnly, updateMerchantVisibility)
 router.post('/applications/:id/extend-trial', extendMerchantTrial)
 router.post('/applications/:id/convert-live', convertMerchantToLive)
 router.post('/applications/:id/request-live', requestMerchantLiveActivation)

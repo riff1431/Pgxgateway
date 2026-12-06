@@ -7,6 +7,7 @@ import { Notification } from '../models/Notification.js'
 import { signToken } from '../utils/jwt.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service.js'
+import { sanitizeMerchantForClient } from '../utils/merchantVisibility.js'
 
 export async function register(req: Request, res: Response, next: NextFunction) {
   try {
@@ -169,22 +170,25 @@ export async function login(req: Request, res: Response, next: NextFunction) {
       success: true,
       message: 'Logged in successfully.',
       token,
-      data: {
-        id: merchant._id,
-        _id: merchant._id,
-        fullName: merchant.fullName,
-        businessEmail: merchant.businessEmail,
-        phone: merchant.phone,
-        avatarUrl: merchant.avatarUrl || '',
-        currentStep: merchant.currentStep,
-        applicationStatus: merchant.applicationStatus,
-        refId: merchant.refId,
-        apiKey: merchant.apiKey,
-        accountMode: merchant.accountMode,
-        trial: merchant.trial,
-        resellerId: merchant.resellerId,
-        offer: merchant.offer,
-      },
+      data: sanitizeMerchantForClient(
+        {
+          id: merchant._id,
+          _id: merchant._id,
+          fullName: merchant.fullName,
+          businessEmail: merchant.businessEmail,
+          phone: merchant.phone,
+          avatarUrl: merchant.avatarUrl || '',
+          currentStep: merchant.currentStep,
+          applicationStatus: merchant.applicationStatus,
+          refId: merchant.refId,
+          apiKey: merchant.apiKey,
+          accountMode: merchant.accountMode,
+          trial: merchant.trial,
+          resellerId: merchant.resellerId,
+          offer: merchant.offer,
+        },
+        merchant.hideOfferAndLedger
+      ),
     })
   } catch (error) {
     next(error)
@@ -203,37 +207,40 @@ export async function getMe(req: AuthRequest, res: Response, next: NextFunction)
 
     res.status(200).json({
       success: true,
-      data: {
-        id: merchant._id,
-        fullName: merchant.fullName,
-        businessEmail: merchant.businessEmail,
-        phone: merchant.phone,
-        whatsapp: merchant.whatsapp,
-        telegram: merchant.telegram,
-        avatarUrl: merchant.avatarUrl || '',
-        legalName: merchant.legalName,
-        industry: merchant.industry,
-        website: merchant.website,
-        yearsInBusiness: merchant.yearsInBusiness,
-        currentProcessor: merchant.currentProcessor,
-        monthlyVolume: merchant.monthlyVolume,
-        avgTransaction: merchant.avgTransaction,
-        chargebackRate: merchant.chargebackRate,
-        switchReason: merchant.switchReason,
-        businessRegDoc: merchant.businessRegDoc,
-        directorIdDoc: merchant.directorIdDoc,
-        processingStatementDoc: merchant.processingStatementDoc,
-        agreedToTerms: merchant.agreedToTerms,
-        currentStep: merchant.currentStep,
-        applicationStatus: merchant.applicationStatus,
-        refId: merchant.refId,
-        apiKey: merchant.apiKey,
-        accountMode: merchant.accountMode,
-        trial: merchant.trial,
-        resellerId: merchant.resellerId,
-        offer: merchant.offer,
-        unreadNotifications: unreadCount,
-      },
+      data: sanitizeMerchantForClient(
+        {
+          id: merchant._id,
+          fullName: merchant.fullName,
+          businessEmail: merchant.businessEmail,
+          phone: merchant.phone,
+          whatsapp: merchant.whatsapp,
+          telegram: merchant.telegram,
+          avatarUrl: merchant.avatarUrl || '',
+          legalName: merchant.legalName,
+          industry: merchant.industry,
+          website: merchant.website,
+          yearsInBusiness: merchant.yearsInBusiness,
+          currentProcessor: merchant.currentProcessor,
+          monthlyVolume: merchant.monthlyVolume,
+          avgTransaction: merchant.avgTransaction,
+          chargebackRate: merchant.chargebackRate,
+          switchReason: merchant.switchReason,
+          businessRegDoc: merchant.businessRegDoc,
+          directorIdDoc: merchant.directorIdDoc,
+          processingStatementDoc: merchant.processingStatementDoc,
+          agreedToTerms: merchant.agreedToTerms,
+          currentStep: merchant.currentStep,
+          applicationStatus: merchant.applicationStatus,
+          refId: merchant.refId,
+          apiKey: merchant.apiKey,
+          accountMode: merchant.accountMode,
+          trial: merchant.trial,
+          resellerId: merchant.resellerId,
+          offer: merchant.offer,
+          unreadNotifications: unreadCount,
+        },
+        merchant.hideOfferAndLedger
+      ),
     })
   } catch (error) {
     next(error)

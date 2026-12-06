@@ -9,6 +9,7 @@ import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 import { getEnabledBridgesForMerchant, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 import { reconcilePendingIfStale } from './webhook.controller.js'
+import { buildRedactedOffer, sanitizeTransactionForClient } from '../utils/merchantVisibility.js'
 
 // Update Step 2: Business & Processing Information
 export async function updateStep2(req: AuthRequest, res: Response, next: NextFunction) {
@@ -211,6 +212,13 @@ export async function getApplicationStatus(req: AuthRequest, res: Response, next
 export async function getProcessingOffer(req: AuthRequest, res: Response, next: NextFunction) {
   try {
     const merchant = req.user!
+    if (merchant.hideOfferAndLedger) {
+      return res.status(200).json({
+        success: true,
+        hideOfferAndLedger: true,
+        data: buildRedactedOffer(merchant.offer?.accepted),
+      })
+    }
 
     res.status(200).json({
       success: true,
@@ -448,7 +456,7 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
     }
 
     const merchant = await Merchant.findById(merchantId).select(
-      'refId legalName fullName resellerId assignedBridge gatewayConfigs offer payoutSettings payoutHistory balance'
+      'refId legalName fullName resellerId assignedBridge gatewayConfigs offer payoutSettings payoutHistory balance hideOfferAndLedger'
     )
     if (!merchant || !merchant.refId) {
       return res.status(404).json({ success: false, message: 'Merchant reference not found.' })
@@ -562,8 +570,28 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
     // Deduct already disbursed amounts from available balance so it stays accurate
     const netAvailable = Math.max(0, availableBalance - totalDeposited)
 
+    if (merchant.hideOfferAndLedger) {
+      return res.status(200).json({
+        success: true,
+        hideOfferAndLedger: true,
+        data: transactions.map(sanitizeTransactionForClient),
+        payoutHistory: [],
+        payoutSettings: {},
+        metrics: {
+          totalGross: 0,
+          totalNet: 0,
+          onHoldBalance: 0,
+          availableBalance: 0,
+          rollingReserveBalance: 0,
+          totalDeposited: 0,
+          totalCount,
+        },
+      })
+    }
+
     return res.status(200).json({
       success: true,
+      hideOfferAndLedger: false,
       data: transactions,
       payoutHistory: (merchant.payoutHistory || []).sort(
         (a, b) => new Date(b.depositedAt).getTime() - new Date(a.depositedAt).getTime()

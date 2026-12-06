@@ -28,6 +28,7 @@ import {
   sanitizeGatewayConfigs,
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
+import { buildRedactedOffer } from '../utils/merchantVisibility.js'
 import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 import { reconcilePendingIfStale } from './webhook.controller.js'
 
@@ -606,11 +607,16 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
     })
 
     // Instant Real-time WebSocket Emission to the Merchant's Room
+    const merchantOfferForSocket = merchant.hideOfferAndLedger
+      ? buildRedactedOffer(merchant.offer?.accepted)
+      : merchant.offer
+
     if (statusChanged || !offerWasProvided) {
       emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
         applicationStatus: merchant.applicationStatus,
         currentStep: merchant.currentStep,
-        offer: merchant.offer,
+        offer: merchantOfferForSocket,
+        hideOfferAndLedger: Boolean(merchant.hideOfferAndLedger),
         accountMode: merchant.accountMode,
         trial: merchant.trial,
         refId: merchant.refId,
@@ -620,7 +626,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
 
     if (offerWasProvided) {
       emitToMerchant(String(merchant._id), WS_EVENTS.OFFER_UPDATED, {
-        offer: merchant.offer,
+        offer: merchantOfferForSocket,
         timestamp: new Date().toISOString(),
       })
     }
@@ -2661,6 +2667,62 @@ export async function updateResellerDefaultBridge(req: AdminRequest, res: Respon
         resellerId: cleanResellerId,
         defaultBridge,
         updatedMerchantsCount: updatedCount,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Toggle per-merchant restricted dashboard visibility (hides offer, fee numbers, and ledger from merchant UI/APIs
+ * while keeping full data visible to Admins & Super Admins).
+ */
+export async function updateMerchantVisibility(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const id = String(req.params.id)
+    const { hideOfferAndLedger } = req.body as { hideOfferAndLedger?: unknown }
+
+    if (typeof hideOfferAndLedger !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'hideOfferAndLedger must be a boolean.',
+      })
+    }
+
+    const merchant = await Merchant.findByIdAndUpdate(
+      id,
+      { $set: { hideOfferAndLedger } },
+      { new: true }
+    )
+
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        message: 'Merchant application not found.',
+      })
+    }
+
+    emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
+      applicationStatus: merchant.applicationStatus,
+      currentStep: merchant.currentStep,
+      offer: hideOfferAndLedger ? buildRedactedOffer(merchant.offer?.accepted) : merchant.offer,
+      hideOfferAndLedger,
+      accountMode: merchant.accountMode,
+      trial: merchant.trial,
+      refId: merchant.refId,
+      timestamp: new Date().toISOString(),
+    })
+
+    return res.status(200).json({
+      success: true,
+      message: hideOfferAndLedger
+        ? 'Offer & ledger hidden from merchant user view.'
+        : 'Full offer & ledger visibility restored for merchant.',
+      data: {
+        _id: merchant._id,
+        refId: merchant.refId,
+        hideOfferAndLedger: Boolean(merchant.hideOfferAndLedger),
       },
     })
   } catch (error) {

@@ -18,6 +18,20 @@ import { generateInvoicePdfBuffer } from '../services/pdf.service.js'
 // ----------------------------------------------------
 export async function getMerchantInvoices(req: AuthRequest, res: Response, next: NextFunction) {
   try {
+    if (req.user?.hideOfferAndLedger) {
+      return res.status(200).json({
+        success: true,
+        hideOfferAndLedger: true,
+        summary: {
+          totalInvoiced: 0,
+          totalPaid: 0,
+          totalOutstanding: 0,
+          invoiceCount: 0,
+        },
+        invoices: [],
+      })
+    }
+
     const merchantId = req.user!._id
     const invoices = await Invoice.find({ merchantId }).sort({ createdAt: -1 }).lean()
 
