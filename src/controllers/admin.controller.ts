@@ -14,7 +14,7 @@ import { SetupMessage } from '../models/SetupMessage.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
-import { triggerManualSubscriptionCycle } from '../services/cron.service.js'
+import { triggerManualSubscriptionCycle, runDailyReserveAndHoldEvaluation } from '../services/cron.service.js'
 import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
 import {
   createNowPaymentsPayout,
@@ -30,6 +30,7 @@ import {
 } from '../utils/gatewayRules.js'
 import { buildRedactedOffer } from '../utils/merchantVisibility.js'
 import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD, resolveMerchantSetupFeeAccounting } from '../utils/setupFee.js'
+import { buildPaymentDueSchedule, normalizeLedgerTransactionFees } from '../utils/ledgerMath.js'
 import { reconcilePendingIfStale } from './webhook.controller.js'
 import { initiateSetupBridgeCheckout } from './setup.controller.js'
 
@@ -1659,9 +1660,11 @@ export async function getAdminTransactions(req: AdminRequest, res: Response, nex
         merchantMapById.get(String(t.merchantId)) ||
         (t.merchantRefId ? merchantMapByRef.get(t.merchantRefId.toUpperCase().trim()) : '') ||
         'Direct Merchant'
+      const normalizedFees = normalizeLedgerTransactionFees(doc)
       return {
         ...doc,
         merchantName: resolvedName,
+        ...normalizedFees,
       }
     })
 
@@ -2912,6 +2915,77 @@ export async function generateAdminSetupFeeLink(req: AdminRequest, res: Response
       amount: result.amount,
       surcharge: result.surcharge,
       bridgeUsed: result.bridgeUsed,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Super Admin "Payment Due" Ledger:
+ * Returns daily maturing settlements & rolling reserves for Today + 7-day forecast + Overdue unpaid items.
+ */
+export async function getPaymentDueLedger(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    await runDailyReserveAndHoldEvaluation()
+
+    const { resellerId, days = '7', date } = req.query
+    const daysAhead = Math.max(1, Math.min(30, parseInt(String(days), 10) || 7))
+
+    let anchorDate = new Date()
+    if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+      const parsed = new Date(`${date.trim()}T00:00:00.000Z`)
+      if (!isNaN(parsed.getTime())) anchorDate = parsed
+    }
+
+    const txnFilter: Record<string, unknown> = {
+      status: 'succeeded',
+      settlementStatus: { $ne: 'paid_out' },
+    }
+
+    if (resellerId && resellerId !== 'all') {
+      const target = String(resellerId).trim()
+      if (target.toLowerCase() === 'admin_root') {
+        txnFilter.$or = [
+          { resellerId: 'admin_root' },
+          { resellerId: { $exists: false } },
+          { resellerId: null },
+          { resellerId: '' },
+        ]
+      } else {
+        txnFilter.resellerId = new RegExp(`^${target}$`, 'i')
+      }
+    }
+
+    const transactions = await Transaction.find(txnFilter)
+      .select(
+        'transactionId merchantId merchantRefId resellerId orderId customerEmail grossAmount platformFeeAmount resellerFeeAmount merchantNetAmount rollingReserveRate rollingReserveAmount settlementHoldDays settlementEligibleAt settlementStatus rollingReserveReleaseAt rollingReserveStatus status createdAt'
+      )
+      .sort({ createdAt: 1 })
+      .lean()
+
+    const merchantIds = transactions.map((t) => t.merchantId).filter(Boolean)
+    const merchantRefs = transactions.map((t) => t.merchantRefId).filter(Boolean)
+
+    const merchants = await Merchant.find({
+      $or: [
+        ...(merchantIds.length > 0 ? [{ _id: { $in: merchantIds } }] : []),
+        ...(merchantRefs.length > 0 ? [{ refId: { $in: merchantRefs } }] : []),
+      ],
+    })
+      .select('_id refId fullName legalName email payoutSettings payoutHistory')
+      .lean()
+
+    const schedule = buildPaymentDueSchedule({
+      transactions,
+      merchants,
+      anchorDate,
+      daysAhead,
+    })
+
+    return res.status(200).json({
+      success: true,
+      data: schedule,
     })
   } catch (error) {
     next(error)

@@ -24,6 +24,7 @@ import {
   findRotatorBridgeTargetById,
 } from '../services/stripeRotator.service.js'
 import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
+import { resolveTransactionFeeBreakdown } from '../utils/ledgerMath.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -887,8 +888,8 @@ async function settleGatewayTransaction(
   // Per-gateway settlement terms (supports independent % + flat cents, hold days, and reserve per bridge)
   const terms = resolveGatewaySettlementTerms(merchant, activeBridgeProfile, resellerConfig, resellerId)
   const {
-    platformFeeRate,
-    resellerFeeRate,
+    platformFeeRate: basePlatformFeeRate,
+    resellerFeeRate: rawResellerFeeRate,
     fixedFeeCents,
     holdDays,
     reserveRate,
@@ -896,23 +897,30 @@ async function settleGatewayTransaction(
     merchantTier,
   } = terms
 
-  const platformFeeCents = Math.min(grossCents, Math.round(grossCents * (platformFeeRate / 100)))
-  const platformFeeAmount = platformFeeCents / 100
-
-  const resellerFeeCents = Math.min(
+  const feeBreakdown = resolveTransactionFeeBreakdown({
     grossCents,
-    Math.round(grossCents * (resellerFeeRate / 100)) + fixedFeeCents
-  )
-  const resellerFeeAmount = resellerFeeCents / 100
-
-  const resellerProfitCents = Math.max(0, resellerFeeCents - platformFeeCents)
-  const resellerProfitAmount = resellerProfitCents / 100
+    resellerId,
+    platformFeeRate: basePlatformFeeRate,
+    resellerFeeRate: rawResellerFeeRate,
+    fixedFeeCents,
+  })
+  const {
+    platformFeeRate,
+    platformFeeCents,
+    platformFeeAmount,
+    transactionFeeCents,
+    transactionFeeAmount,
+    resellerFeeRate,
+    resellerFeeCents,
+    resellerFeeAmount,
+    resellerProfitCents,
+    resellerProfitAmount,
+    merchantNetCents,
+    merchantNetAmount,
+  } = feeBreakdown
 
   const reserveCents = reserveRate > 0 && reserveDays > 0 ? Math.round(grossCents * (reserveRate / 100)) : 0
   const reserveAmount = reserveCents / 100
-
-  const merchantNetCents = Math.max(0, grossCents - resellerFeeCents)
-  const merchantNetAmount = merchantNetCents / 100
 
   const settlementEligibleAt = new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000)
   const rollingReserveReleaseAt = new Date(Date.now() + reserveDays * 24 * 60 * 60 * 1000)
@@ -957,6 +965,8 @@ async function settleGatewayTransaction(
           resellerFeeAmount,
           resellerFeeCents,
           fixedFeeCents,
+          transactionFeeCents,
+          transactionFeeAmount,
           resellerProfitAmount,
           resellerProfitCents,
           merchantNetAmount,
@@ -1008,6 +1018,8 @@ async function settleGatewayTransaction(
         resellerFeeAmount,
         resellerFeeCents,
         fixedFeeCents,
+        transactionFeeCents,
+        transactionFeeAmount,
         resellerProfitAmount,
         resellerProfitCents,
         merchantNetAmount,
