@@ -161,7 +161,7 @@ export function normalizeLedgerTransactionFees(txn: {
     resolvedPlatformFeeRate: breakdown.platformFeeRate,
     resolvedPlatformFeeAmount: breakdown.platformFeeAmount,
     resolvedTransactionFeeAmount:
-      typeof txn.transactionFeeAmount === 'number'
+      typeof txn.transactionFeeAmount === 'number' && txn.transactionFeeAmount > 0
         ? txn.transactionFeeAmount
         : breakdown.transactionFeeAmount,
     resolvedMerchantNetAmount:

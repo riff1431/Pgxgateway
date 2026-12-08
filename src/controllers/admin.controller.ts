@@ -3285,7 +3285,7 @@ export async function markMerchantMonthlyPaid(req: AdminRequest, res: Response, 
       status: 'paid',
       dueDate: now,
       paidAt: now,
-      paymentMethod: 'manual',
+      paymentMethod: 'bank_transfer',
       adminNotes: `Marked paid by ${req.admin?.email || 'Super Admin'} via Clients Due ledger.`,
     })
 

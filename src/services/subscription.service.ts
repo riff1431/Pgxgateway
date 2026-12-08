@@ -106,7 +106,7 @@ export async function evaluateMonthlyMaintenanceGraceAndSuspensions(now = new Da
         merchantId: m._id,
         title: 'Monthly Maintenance Fee Due — 48 Hours Remaining',
         content: `Your monthly maintenance fee of $${monthlyFee.toFixed(2)} is due. Please complete payment within 48 hours to avoid automatic gateway suspension.`,
-        type: 'payment',
+        type: 'system',
       })
 
       emitToMerchant(String(m._id), WS_EVENTS.NEW_NOTIFICATION, {
