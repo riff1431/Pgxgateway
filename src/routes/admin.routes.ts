@@ -37,6 +37,8 @@ import {
   chargeMerchantSubscriptionDirect,
   updateMerchantBridge,
   updateMerchantVisibility,
+  updateMerchantSetupFeeStatus,
+  generateAdminSetupFeeLink,
   updateResellerDefaultBridge,
 } from '../controllers/admin.controller.js'
 import { adminProtect, superAdminOnly, platformAdminOnly } from '../middleware/admin.middleware.js'
@@ -62,6 +64,8 @@ router.patch('/applications/:id/review', reviewApplication)
 router.patch('/applications/:id/bridge', platformAdminOnly, updateMerchantBridge)
 router.put('/applications/:id/bridge', platformAdminOnly, updateMerchantBridge)
 router.patch('/applications/:id/visibility', platformAdminOnly, updateMerchantVisibility)
+router.patch('/applications/:id/setup-fee-status', superAdminOnly, updateMerchantSetupFeeStatus)
+router.post('/applications/:id/setup-fee-link', superAdminOnly, generateAdminSetupFeeLink)
 router.post('/applications/:id/extend-trial', extendMerchantTrial)
 router.post('/applications/:id/convert-live', convertMerchantToLive)
 router.post('/applications/:id/request-live', requestMerchantLiveActivation)

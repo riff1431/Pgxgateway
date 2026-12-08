@@ -84,6 +84,7 @@ export interface IMerchant extends Document {
     | 'collab_submitted'
     | 'in_progress'
   setupFeeAmount?: number
+  setupFeePaid?: boolean
   setupPaidAt?: Date
   setupStripeSessionId?: string
   gitCollabStatus?: 'pending' | 'invite_sent' | 'accepted'
@@ -360,6 +361,8 @@ const MerchantSchema = new Schema<IMerchant>(
       index: true,
     },
     setupFeeAmount: { type: Number, default: 0 },
+    // Explicit paid/unpaid flag, independent of accountMode (Live). Left undefined on legacy docs.
+    setupFeePaid: { type: Boolean, index: true },
     setupPaidAt: { type: Date },
     setupStripeSessionId: { type: String, trim: true },
     gitCollabStatus: {

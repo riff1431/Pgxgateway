@@ -29,8 +29,9 @@ import {
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
 import { buildRedactedOffer } from '../utils/merchantVisibility.js'
-import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
+import { hasSubmittedCryptoPayment, isSetupPaymentPendingStatus, parseSetupFeeUSD, resolveMerchantSetupFeeAccounting } from '../utils/setupFee.js'
 import { reconcilePendingIfStale } from './webhook.controller.js'
+import { initiateSetupBridgeCheckout } from './setup.controller.js'
 
 function sanitizeCryptoPaymentForResponse(doc: Record<string, any>): void {
   if (!doc.cryptoPayment) return
@@ -42,6 +43,15 @@ function sanitizeCryptoPaymentForResponse(doc: Record<string, any>): void {
   if (amt === 450 || amt === undefined || amt === null) {
     doc.cryptoPayment.amount = 999
   }
+}
+
+/**
+ * Attaches the resolved setup-fee accounting view (independent of Live status) to an admin-facing merchant payload.
+ */
+function attachSetupFeeAccounting(doc: Record<string, any>): void {
+  const acc = resolveMerchantSetupFeeAccounting(doc)
+  doc.resolvedSetupFeePaid = acc.isPaid
+  doc.resolvedSetupFeeAmount = acc.countedAmountUSD
 }
 
 // Admin / Reseller / Super Admin Login
@@ -292,6 +302,7 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
     const sanitizedMerchants = merchants.map((m) => {
       const doc: any = m.toObject ? m.toObject() : { ...m }
       sanitizeCryptoPaymentForResponse(doc)
+      attachSetupFeeAccounting(doc)
       doc.unreadMessagesCount = unreadMap.get(String(m._id)) || 0
       return doc
     })
@@ -337,6 +348,7 @@ export async function getApplicationById(req: Request, res: Response, next: Next
 
     const doc = merchant.toObject ? merchant.toObject() : { ...merchant }
     sanitizeCryptoPaymentForResponse(doc)
+    attachSetupFeeAccounting(doc)
 
     res.status(200).json({
       success: true,
@@ -390,6 +402,7 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
 
     const statusChanged = previousStatus !== status
     merchant.applicationStatus = status
+    const priorSetupAcc = resolveMerchantSetupFeeAccounting(merchant)
 
     // Ensure unique standardized refId is generated if missing
     if (!merchant.refId) {
@@ -423,7 +436,10 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           status: 'converted',
           maxTestAmount: 100,
         }
-        merchant.setupStatus = 'paid_setup'
+        // Going Live does NOT imply the setup fee was paid; track it independently.
+        if (typeof merchant.setupFeePaid !== 'boolean' && !priorSetupAcc.isPaid) {
+          merchant.setupFeePaid = false
+        }
 
         if (merchant.liveActivationRequest && merchant.liveActivationRequest.status === 'pending') {
           merchant.liveActivationRequest.status = 'approved'
@@ -733,6 +749,7 @@ export async function convertMerchantToLive(req: AdminRequest, res: Response, ne
       return res.status(404).json({ success: false, message: 'Merchant not found.' })
     }
 
+    const priorSetupAccLive = resolveMerchantSetupFeeAccounting(merchant)
     merchant.accountMode = 'live'
     merchant.trial = {
       isActive: false,
@@ -742,7 +759,10 @@ export async function convertMerchantToLive(req: AdminRequest, res: Response, ne
       status: 'converted',
       maxTestAmount: 100,
     }
-    merchant.setupStatus = 'paid_setup'
+    // Going Live does NOT imply the setup fee was paid; track it independently.
+    if (typeof merchant.setupFeePaid !== 'boolean' && !priorSetupAccLive.isPaid) {
+      merchant.setupFeePaid = false
+    }
 
     if (merchant.liveActivationRequest && merchant.liveActivationRequest.status === 'pending') {
       merchant.liveActivationRequest.status = 'approved'
@@ -1692,7 +1712,7 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
       endDate = new Date()
     }
 
-    const txnMatch: Record<string, unknown> = { status: 'succeeded' }
+    const txnMatch: Record<string, unknown> = { status: 'succeeded', transactionId: { $not: /^TXN_SETUP_/ } }
     if (startDate) {
       txnMatch.createdAt = {
         $gte: startDate,
@@ -1725,7 +1745,9 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
           },
         },
       ]),
-      Merchant.find(period === 'all' || period === 'ytd' ? { applicationStatus: 'approved' } : merchantFilter).select('setupFeeAmount offer subscription tier'),
+      Merchant.find({ applicationStatus: 'approved' }).select(
+        'setupFeePaid setupFeeAmount setupPaidAt setupStatus setupStripeSessionId accountMode applicationStatus offer subscription tier createdAt cryptoPayment.status'
+      ),
     ])
 
     const agg = txnAgg[0] || {
@@ -1738,27 +1760,32 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
 
     let totalSetupFees = 0
     let totalMonthlyRecurring = 0
+    let paidSetupMerchantsCount = 0
+    let activeSubscriptionsCount = 0
+
+    const inRange = (d?: Date | string | null): boolean => {
+      if (!startDate) return true
+      if (!d) return false
+      const t = new Date(d).getTime()
+      return t >= startDate.getTime() && (!endDate || t <= endDate.getTime())
+    }
 
     for (const m of approvedList) {
-      let sFee = m.setupFeeAmount || 0
-      if (!sFee && m.offer?.setupFee) {
-        const parsed = parseFloat(m.offer.setupFee.replace(/[^0-9.]/g, ''))
-        if (!isNaN(parsed) && parsed > 0) sFee = parsed
+      // Setup fees: count ONLY merchants whose setup fee is actually paid (Live status alone does not count)
+      const acc = resolveMerchantSetupFeeAccounting(m as any)
+      if (acc.isPaid && acc.countedAmountUSD > 0 && inRange((m as any).setupPaidAt || (m as any).createdAt)) {
+        totalSetupFees += acc.countedAmountUSD
+        paidSetupMerchantsCount += 1
       }
-      if (!sFee) {
-        sFee = m.offer?.tier === 2 ? 2500 : 1499
-      }
-      totalSetupFees += sFee
 
-      let mFee = m.subscription?.monthlyFee || 0
-      if (!mFee && m.offer?.monthlyFee) {
-        const parsedM = parseFloat(m.offer.monthlyFee.replace(/[^0-9.]/g, ''))
-        if (!isNaN(parsedM) && parsedM > 0) mFee = parsedM
+      // Monthly recurring: count ONLY genuinely active subscriptions with a real fee
+      const mFee = Number(m.subscription?.monthlyFee || 0)
+      if (m.subscription?.status === 'active' && mFee > 0) {
+        if (!startDate || inRange(m.subscription?.lastBilledDate)) {
+          totalMonthlyRecurring += mFee
+          activeSubscriptionsCount += 1
+        }
       }
-      if (!mFee) {
-        mFee = 499
-      }
-      totalMonthlyRecurring += mFee
     }
 
     const totalPlatformRevenue = Number((agg.totalPlatformFees + totalSetupFees + totalMonthlyRecurring).toFixed(2))
@@ -1775,6 +1802,8 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
         approvedMerchants,
         platformFeeRate: 9.0,
         totalSetupFees: Number(totalSetupFees.toFixed(2)),
+        paidSetupMerchantsCount,
+        activeSubscriptionsCount,
         totalMonthlyRecurring: Number(totalMonthlyRecurring.toFixed(2)),
         totalPlatformRevenue,
         period,
@@ -2724,6 +2753,165 @@ export async function updateMerchantVisibility(req: AdminRequest, res: Response,
         refId: merchant.refId,
         hideOfferAndLedger: Boolean(merchant.hideOfferAndLedger),
       },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * SuperAdmin toggle for Setup Fee Paid / Unpaid status + custom paid amount,
+ * completely independent from Live processing status.
+ */
+export async function updateMerchantSetupFeeStatus(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const id = String(req.params.id)
+    const { paid, amount } = req.body as { paid?: unknown; amount?: unknown }
+
+    if (typeof paid !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'paid must be a boolean.',
+      })
+    }
+
+    const merchant = await Merchant.findById(id)
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        message: 'Merchant application not found.',
+      })
+    }
+
+    if (paid) {
+      let resolvedAmount = 0
+      if (amount !== undefined && amount !== null && amount !== '') {
+        const parsed = Number(amount)
+        if (isNaN(parsed) || parsed < 0) {
+          return res.status(400).json({
+            success: false,
+            message: 'Setup fee amount must be a valid non-negative number.',
+          })
+        }
+        resolvedAmount = Math.round(parsed * 100) / 100
+      } else if (typeof merchant.setupFeeAmount === 'number' && merchant.setupFeeAmount > 0) {
+        resolvedAmount = merchant.setupFeeAmount
+      } else {
+        const parsedOfferFee = parseSetupFeeUSD(merchant.offer?.setupFee)
+        if (parsedOfferFee !== undefined) {
+          resolvedAmount = parsedOfferFee
+        }
+      }
+
+      merchant.setupFeePaid = true
+      merchant.setupFeeAmount = resolvedAmount
+      merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+      if (isSetupPaymentPendingStatus(merchant.setupStatus)) {
+        merchant.setupStatus = 'paid_setup'
+      }
+    } else {
+      merchant.setupFeePaid = false
+      merchant.setupFeeAmount = 0
+      merchant.setupPaidAt = undefined
+      if (merchant.setupStatus === 'paid_setup') {
+        merchant.setupStatus = 'payment_pending'
+      }
+    }
+
+    await merchant.save()
+
+    const doc: any = merchant.toObject ? merchant.toObject() : { ...merchant }
+    attachSetupFeeAccounting(doc)
+
+    return res.status(200).json({
+      success: true,
+      message: paid
+        ? `Setup fee marked as PAID ($${Number(merchant.setupFeeAmount || 0).toFixed(2)}).`
+        : 'Setup fee marked as UNPAID ($0.00 counted in revenue).',
+      data: {
+        _id: merchant._id,
+        refId: merchant.refId,
+        setupFeePaid: Boolean(merchant.setupFeePaid),
+        setupFeeAmount: merchant.setupFeeAmount || 0,
+        setupPaidAt: merchant.setupPaidAt || null,
+        setupStatus: merchant.setupStatus,
+        resolvedSetupFeePaid: doc.resolvedSetupFeePaid,
+        resolvedSetupFeeAmount: doc.resolvedSetupFeeAmount,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * SuperAdmin generator for a custom Setup Fee Stripe Checkout Link (e.g. $499)
+ * usable for any merchant even after they have already been put Live.
+ */
+export async function generateAdminSetupFeeLink(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const id = String(req.params.id)
+    const { amount, includeStripeFee = false } = req.body as {
+      amount?: unknown
+      includeStripeFee?: boolean
+    }
+
+    const parsedAmount = Number(amount)
+    if (isNaN(parsedAmount) || parsedAmount < 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid setup fee amount of at least $1.00.',
+      })
+    }
+
+    const merchant = await Merchant.findById(id)
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        message: 'Merchant application not found.',
+      })
+    }
+
+    let sysCfg = await SystemConfig.findOne()
+    if (!sysCfg) {
+      sysCfg = await SystemConfig.create({ siteName: 'PGX Gateway' })
+    }
+
+    const clientOrigin =
+      (typeof req.headers.origin === 'string' && req.headers.origin.startsWith('http')
+        ? req.headers.origin
+        : 'https://pgxgateway.com').replace(/\/+$/, '')
+
+    const successUrl = `${clientOrigin}/dashboard?tab=integration&setup_payment=success&session_id={CHECKOUT_SESSION_ID}`
+    const cancelUrl = `${clientOrigin}/dashboard?tab=integration&setup_payment=cancelled`
+
+    const result = await initiateSetupBridgeCheckout(merchant, sysCfg, {
+      baseAmountUSD: parsedAmount,
+      includeStripeFee: Boolean(includeStripeFee),
+      successUrl,
+      cancelUrl,
+      generatedByAdmin: true,
+      adminEmail: req.admin?.email || 'super_admin',
+    })
+
+    if (!result.ok) {
+      return res.status(result.status).json({
+        success: false,
+        message: result.message,
+      })
+    }
+
+    merchant.setupStripeSessionId = result.sessionId
+    await merchant.save()
+
+    return res.status(200).json({
+      success: true,
+      checkoutUrl: result.checkoutUrl,
+      sessionId: result.sessionId,
+      baseAmount: result.baseAmount,
+      amount: result.amount,
+      surcharge: result.surcharge,
+      bridgeUsed: result.bridgeUsed,
     })
   } catch (error) {
     next(error)

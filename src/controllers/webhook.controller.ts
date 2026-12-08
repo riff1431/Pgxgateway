@@ -161,6 +161,7 @@ async function processSetupFeeCheckout(session: Stripe.Checkout.Session, eventId
     merchant.trial.isActive = false
     merchant.trial.status = 'converted'
   }
+  merchant.setupFeePaid = true
   merchant.setupFeeAmount = amountTotal
   merchant.setupPaidAt = new Date()
   merchant.setupStripeSessionId = session.id
@@ -730,13 +731,24 @@ async function settleGatewayTransaction(
   if (isSetupFee) {
     console.log(`[Gateway Settlement] Processing Setup Fee via bridge for merchant ${merchant.fullName} (${merchant.refId})`)
 
-    merchant.setupStatus = 'information_pending'
+    const rawBaseAmt = Number(existingTxn?.metadata?.setupBaseAmount)
+    const recordedSetupFee = !isNaN(rawBaseAmt) && rawBaseAmt > 0 ? rawBaseAmt : grossAmount
+
+    if (
+      !merchant.setupStatus ||
+      merchant.setupStatus === 'payment_pending' ||
+      merchant.setupStatus === 'pending_payment' ||
+      merchant.setupStatus === 'crypto_pending'
+    ) {
+      merchant.setupStatus = 'information_pending'
+    }
     merchant.accountMode = 'live'
     if (merchant.trial) {
       merchant.trial.isActive = false
       merchant.trial.status = 'converted'
     }
-    merchant.setupFeeAmount = grossAmount
+    merchant.setupFeePaid = true
+    merchant.setupFeeAmount = recordedSetupFee
     merchant.setupPaidAt = new Date()
     merchant.setupStripeSessionId = stripeSessionId
 
