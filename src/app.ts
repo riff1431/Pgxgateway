@@ -4,7 +4,39 @@ import helmet from 'helmet'
 import morgan from 'morgan'
 import path from 'node:path'
 import { config } from './config/env.js'
+import { ResellerConfig } from './models/ResellerConfig.js'
 import apiRouter from './routes/index.js'
+
+let cachedResellerDomains = new Set<string>()
+let cachedDomainsAt = 0
+
+export async function isAllowedResellerOrigin(origin: string): Promise<boolean> {
+  try {
+    const hostname = new URL(origin).hostname.toLowerCase().replace(/^www\./, '')
+    if (!hostname) return false
+    const now = Date.now()
+    if (now - cachedDomainsAt > 30_000) {
+      const docs = await ResellerConfig.find({
+        status: 'active',
+        domains: { $exists: true, $ne: [] },
+      })
+        .select('domains')
+        .lean()
+      const next = new Set<string>()
+      for (const d of docs) {
+        for (const dom of d.domains || []) {
+          const clean = String(dom || '').trim().toLowerCase().replace(/^www\./, '')
+          if (clean) next.add(clean)
+        }
+      }
+      cachedResellerDomains = next
+      cachedDomainsAt = now
+    }
+    return cachedResellerDomains.has(hostname)
+  } catch {
+    return false
+  }
+}
 import { errorHandler } from './middleware/errorHandler.js'
 import { notFound } from './middleware/notFound.js'
 
@@ -40,7 +72,9 @@ export function createApp() {
         if (allAllowed.includes(origin)) {
           return callback(null, true)
         }
-        return callback(null, false)
+        isAllowedResellerOrigin(origin)
+          .then((allowed) => callback(null, allowed))
+          .catch(() => callback(null, false))
       },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],

@@ -11,8 +11,11 @@ import invoiceRoutes from './invoice.routes.js'
 import resellerRoutes from './reseller.routes.js'
 import reviewRoutes from './review.routes.js'
 import paymentLinkRoutes from './paymentLink.routes.js'
+import { getPublicBranding } from '../controllers/admin.controller.js'
 
 const apiRouter = Router()
+
+apiRouter.get('/public/branding', getPublicBranding)
 
 // Public Webhooks (Mounted with raw body parser for signature integrity)
 apiRouter.use('/webhooks', webhookRoutes)

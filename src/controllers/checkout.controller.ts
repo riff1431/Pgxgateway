@@ -5,6 +5,7 @@ import { config } from '../config/env.js'
 import { Merchant, type IMerchant } from '../models/Merchant.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
+import { Lead } from '../models/Lead.js'
 import { SystemConfig, VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
@@ -37,6 +38,11 @@ export interface BridgeCheckoutParams {
   currency?: string
   orderId?: string
   customerEmail?: string
+  customerName?: string
+  customerPhone?: string
+  marketingConsent?: boolean
+  consentTextVersion?: string
+  leadSource?: string
   productName?: string
   successUrl: string
   cancelUrl: string
@@ -614,6 +620,11 @@ export async function executeBridgeCheckoutForMerchant(
 
   try {
     const pendingTxnId = `TXN_PEND_${Date.now().toString().slice(-4)}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+    const normalizedEmail = params.customerEmail ? String(params.customerEmail).trim().toLowerCase() : ''
+    const cleanName = params.customerName ? String(params.customerName).trim() : ''
+    const cleanPhone = params.customerPhone ? String(params.customerPhone).trim() : ''
+    const consented = params.marketingConsent === true
+
     await Transaction.create({
       transactionId: pendingTxnId,
       resellerId,
@@ -637,19 +648,51 @@ export async function executeBridgeCheckoutForMerchant(
       merchantNetAmount: 0,
       merchantNetCents: 0,
       status: 'pending',
-      customerEmail: params.customerEmail,
+      customerEmail: normalizedEmail || undefined,
+      customerName: cleanName || undefined,
+      customerPhone: cleanPhone || undefined,
       productName: params.productName,
       metadata: {
         rawOrderId,
         cleanOrderNum,
         paymentRef,
         checkoutUrl,
+        marketingConsent: consented,
+        consentTextVersion: params.consentTextVersion || 'v1_checkout_optin',
         ...extraTxnMeta,
         ...(params.extraMetadata || {}),
       },
     })
+
+    if (normalizedEmail) {
+      const updateOps: Record<string, unknown> = {
+        $set: {
+          merchantRefId: merchant.refId,
+          resellerId: resellerId || 'admin_root',
+          source: params.leadSource || 'checkout',
+          consentTextVersion: params.consentTextVersion || 'v1_checkout_optin',
+          lastTransactionAt: new Date(),
+          ...(cleanName ? { name: cleanName } : {}),
+          ...(cleanPhone ? { phone: cleanPhone } : {}),
+          ...(consented ? { consentMarketing: true, consentedAt: new Date() } : {}),
+        },
+        $setOnInsert: {
+          ...(!consented ? { consentMarketing: false } : {}),
+          ...(!cleanName ? { name: '' } : {}),
+          ...(!cleanPhone ? { phone: '' } : {}),
+        },
+        $addToSet: {
+          transactionIds: pendingTxnId,
+        },
+      }
+      await Lead.findOneAndUpdate(
+        { merchantId: merchant._id, email: normalizedEmail },
+        updateOps,
+        { upsert: true, new: true }
+      )
+    }
   } catch (pendingErr: any) {
-    console.warn(`[Checkout] Non-blocking pending transaction save notice: ${pendingErr.message}`)
+    console.warn(`[Checkout] Non-blocking pending transaction/lead save notice: ${pendingErr.message}`)
   }
 
   return {
@@ -720,6 +763,10 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       currency = 'USD',
       orderId,
       customerEmail,
+      customerName,
+      customerPhone,
+      marketingConsent,
+      consentTextVersion,
       productName,
       successUrl,
       cancelUrl,
@@ -783,6 +830,10 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       currency,
       orderId,
       customerEmail,
+      customerName,
+      customerPhone,
+      marketingConsent: marketingConsent === true,
+      consentTextVersion: typeof consentTextVersion === 'string' ? consentTextVersion : undefined,
       productName,
       successUrl: resolvedSuccessUrl,
       cancelUrl: resolvedCancelUrl,

@@ -22,6 +22,7 @@ import {
   getAdminTransactions,
   getPaymentDueLedger,
   getClientsDueLedger,
+  getAdminLeads,
   waiveMerchantMonthlyFee,
   markMerchantMonthlyPaid,
   getSuperAdminAnalytics,
@@ -36,6 +37,7 @@ import {
   updateResellerStatus,
   resetResellerPassword,
   updateResellerFeeStructure,
+  updateResellerTenantConfig,
   reassignMerchantReseller,
   triggerAdminSubscriptionCycle,
   chargeMerchantSubscriptionDirect,
@@ -83,6 +85,7 @@ router.patch('/stripe-config', updateResellerStripeConfig)
 router.get('/transactions', getAdminTransactions)
 router.get('/payment-due', superAdminOnly, getPaymentDueLedger)
 router.get('/clients-due', superAdminOnly, getClientsDueLedger)
+router.get('/leads', superAdminOnly, getAdminLeads)
 router.patch('/applications/:id/monthly-waive', superAdminOnly, waiveMerchantMonthlyFee)
 router.post('/applications/:id/monthly-mark-paid', superAdminOnly, markMerchantMonthlyPaid)
 router.post('/transactions/reconcile-pending', platformAdminOnly, handleReconcilePendingTransactions)
@@ -100,6 +103,7 @@ router.post('/super-resellers', superAdminOnly, createResellerTenant)
 router.patch('/super-resellers/:resellerId/status', superAdminOnly, updateResellerStatus)
 router.post('/super-resellers/:resellerId/reset-password', superAdminOnly, resetResellerPassword)
 router.patch('/super-resellers/:resellerId/fees', superAdminOnly, updateResellerFeeStructure)
+router.patch('/super-resellers/:resellerId/config', superAdminOnly, updateResellerTenantConfig)
 router.patch('/super-resellers/:resellerId/bridge', superAdminOnly, updateResellerDefaultBridge)
 router.patch('/super-merchants/:merchantId/reassign', superAdminOnly, reassignMerchantReseller)
 

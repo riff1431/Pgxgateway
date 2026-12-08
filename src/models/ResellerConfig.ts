@@ -27,6 +27,26 @@ export interface IResellerConfig extends Document {
   totalResellerProfit: number
   payoutTerms?: string
   defaultBridge?: BridgeProfile
+  domains?: string[]
+  branding?: {
+    siteName?: string
+    logoUrl?: string
+    faviconUrl?: string
+    primaryColor?: string
+    supportEmail?: string
+    supportPhone?: string
+    supportWhatsapp?: string
+    supportTelegram?: string
+  }
+  pricing?: {
+    wholesalePct?: number
+    wholesaleFixedCents?: number
+    setupFee?: number
+    monthlyFee?: number
+    holdDays?: number
+    reserveRate?: number
+    reserveDays?: number
+  }
   createdBy?: string
   createdAt: Date
   updatedAt: Date
@@ -97,6 +117,30 @@ const ResellerConfigSchema = new Schema<IResellerConfig>(
       type: String,
       enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator'],
       default: 'marketplace',
+    },
+    domains: {
+      type: [String],
+      default: [],
+      index: true,
+    },
+    branding: {
+      siteName: { type: String, trim: true },
+      logoUrl: { type: String, trim: true },
+      faviconUrl: { type: String, trim: true },
+      primaryColor: { type: String, trim: true },
+      supportEmail: { type: String, trim: true },
+      supportPhone: { type: String, trim: true },
+      supportWhatsapp: { type: String, trim: true },
+      supportTelegram: { type: String, trim: true },
+    },
+    pricing: {
+      wholesalePct: { type: Number, min: 0 },
+      wholesaleFixedCents: { type: Number, min: 0 },
+      setupFee: { type: Number, min: 0 },
+      monthlyFee: { type: Number, min: 0 },
+      holdDays: { type: Number, min: 0 },
+      reserveRate: { type: Number, min: 0 },
+      reserveDays: { type: Number, min: 0 },
     },
     createdBy: { type: String, default: 'super_admin' },
   },

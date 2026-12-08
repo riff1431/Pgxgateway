@@ -183,16 +183,29 @@ export function parseOfferRateString(rateStr?: string): { ratePct?: number; fixe
 export function resolveGatewaySettlementTerms(
   merchant: Pick<IMerchant, 'resellerId' | 'offer' | 'gatewayConfigs'>,
   bridge: BridgeProfile,
-  resellerConfig: Pick<IResellerConfig, 'feeSettings'> | null | undefined,
+  resellerConfig: Pick<IResellerConfig, 'feeSettings' | 'pricing'> | null | undefined,
   resellerId: string
 ): ResolvedSettlementTerms {
   const isArxoReseller = resellerId === 'ARXO' || String(merchant.resellerId) === 'ARXO'
   const merchantTier: 1 | 2 = merchant.offer?.tier === 2 ? 2 : 1
 
-  let platformFeeRate = resellerConfig?.feeSettings?.basePlatformFee ?? 9.0
-  let holdDays = 14
-  let reserveRate = 10.0
-  let reserveDays = 60
+  const wholesalePricing = resellerConfig?.pricing
+  let platformFeeRate =
+    typeof wholesalePricing?.wholesalePct === 'number' && !isNaN(wholesalePricing.wholesalePct)
+      ? wholesalePricing.wholesalePct
+      : (resellerConfig?.feeSettings?.basePlatformFee ?? 9.0)
+  let holdDays =
+    typeof wholesalePricing?.holdDays === 'number' && !isNaN(wholesalePricing.holdDays)
+      ? Math.max(0, Math.round(wholesalePricing.holdDays))
+      : 14
+  let reserveRate =
+    typeof wholesalePricing?.reserveRate === 'number' && !isNaN(wholesalePricing.reserveRate)
+      ? wholesalePricing.reserveRate
+      : 10.0
+  let reserveDays =
+    typeof wholesalePricing?.reserveDays === 'number' && !isNaN(wholesalePricing.reserveDays)
+      ? Math.max(0, Math.round(wholesalePricing.reserveDays))
+      : 60
 
   if (isArxoReseller) {
     if (merchantTier === 2) {
@@ -209,14 +222,17 @@ export function resolveGatewaySettlementTerms(
   }
 
   let merchantConfiguredRate = resellerConfig?.feeSettings?.merchantFeeRate || 12.0
-  let fixedFeeCents = 0
+  let fixedFeeCents =
+    typeof wholesalePricing?.wholesaleFixedCents === 'number' && !isNaN(wholesalePricing.wholesaleFixedCents)
+      ? Math.max(0, Math.round(wholesalePricing.wholesaleFixedCents))
+      : 0
 
   const parsedOffer = parseOfferRateString(merchant.offer?.rate)
   if (parsedOffer.ratePct !== undefined && parsedOffer.ratePct >= platformFeeRate) {
     merchantConfiguredRate = parsedOffer.ratePct
   }
   if (parsedOffer.fixedCents !== undefined) {
-    fixedFeeCents = parsedOffer.fixedCents
+    fixedFeeCents = Math.max(fixedFeeCents, parsedOffer.fixedCents)
   }
 
   let resellerFeeRate = Math.max(platformFeeRate, merchantConfiguredRate)

@@ -1,6 +1,7 @@
 import { Server as HttpServer } from 'node:http'
 import { Server, Socket } from 'socket.io'
 import { config } from '../config/env.js'
+import { isAllowedResellerOrigin } from '../app.js'
 import { verifyToken } from '../utils/jwt.js'
 
 let io: Server | null = null
@@ -32,7 +33,9 @@ export function initSocket(httpServer: HttpServer): Server {
         if (allAllowed.includes(origin)) {
           return callback(null, true)
         }
-        return callback(null, false)
+        isAllowedResellerOrigin(origin)
+          .then((allowed) => callback(null, allowed))
+          .catch(() => callback(null, false))
       },
       methods: ['GET', 'POST', 'PATCH', 'DELETE'],
       credentials: true,

@@ -36,6 +36,7 @@ export interface ITransaction extends Document {
   status: 'pending' | 'succeeded' | 'failed' | 'refunded'
   customerEmail?: string
   customerName?: string
+  customerPhone?: string
   orderId?: string
   paymentRef?: string
   bridgeProfile?: BridgeProfile
@@ -227,6 +228,10 @@ const TransactionSchema = new Schema<ITransaction>(
       lowercase: true,
     },
     customerName: {
+      type: String,
+      trim: true,
+    },
+    customerPhone: {
       type: String,
       trim: true,
     },

@@ -9,6 +9,7 @@ import { Notification } from '../models/Notification.js'
 import { SystemConfig, VALID_BRIDGE_PROFILES } from '../models/SystemConfig.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
+import { Lead } from '../models/Lead.js'
 import { Invoice } from '../models/Invoice.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
@@ -32,6 +33,7 @@ import {
 import {
   bridgeToConfigKey,
   getEnabledBridgesForMerchant,
+  parseOfferRateString,
   sanitizeGatewayConfigs,
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
@@ -494,8 +496,52 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       }
     }
 
+    const isPlatformRoot =
+      req.admin?.role === 'super_admin' ||
+      req.admin?.resellerId === 'admin_root' ||
+      req.admin?.resellerId === 'super_admin_root'
+
     let offerWasProvided = false
     if (offer && typeof offer === 'object') {
+      if (!isPlatformRoot && req.admin?.resellerId) {
+        const resellerDoc = await ResellerConfig.findOne({ resellerId: req.admin.resellerId }).lean()
+        const floorPct = resellerDoc?.pricing?.wholesalePct ?? resellerDoc?.feeSettings?.basePlatformFee ?? 9.0
+        const floorFixed = resellerDoc?.pricing?.wholesaleFixedCents ?? 0
+        const floorSetup = resellerDoc?.pricing?.setupFee ?? 0
+        const floorMonthly = resellerDoc?.pricing?.monthlyFee ?? 0
+
+        const parsedRate = parseOfferRateString(offer.rate || merchant.offer?.rate)
+        if (parsedRate.ratePct !== undefined && parsedRate.ratePct < floorPct) {
+          return res.status(400).json({
+            success: false,
+            message: `Merchant rate (${parsedRate.ratePct}%) cannot be lower than your locked wholesale floor (${floorPct}%).`,
+          })
+        }
+        if (floorFixed > 0 && (parsedRate.fixedCents ?? 0) < floorFixed) {
+          return res.status(400).json({
+            success: false,
+            message: `Per-transaction fixed fee (${parsedRate.fixedCents ?? 0}c) cannot be lower than your locked wholesale floor (${floorFixed}c).`,
+          })
+        }
+        const rawSetupVal = parseSetupFeeUSD(
+          offer.setupFee !== undefined ? String(offer.setupFee) : merchant.offer?.setupFee
+        )
+        if (floorSetup > 0 && rawSetupVal !== undefined && rawSetupVal < floorSetup) {
+          return res.status(400).json({
+            success: false,
+            message: `Setup fee ($${rawSetupVal}) cannot be lower than your locked wholesale floor ($${floorSetup}).`,
+          })
+        }
+        const rawMonthlyStr = offer.monthlyFee !== undefined ? String(offer.monthlyFee) : merchant.offer?.monthlyFee
+        const rawMonthlyVal = rawMonthlyStr ? parseFloat(rawMonthlyStr.replace(/[^0-9.]/g, '')) : NaN
+        if (floorMonthly > 0 && !isNaN(rawMonthlyVal) && rawMonthlyVal < floorMonthly) {
+          return res.status(400).json({
+            success: false,
+            message: `Monthly fee ($${rawMonthlyVal}) cannot be lower than your locked wholesale floor ($${floorMonthly}).`,
+          })
+        }
+      }
+
       offerWasProvided = true
       const isNowAvailable = offer.isAvailable !== undefined ? Boolean(offer.isAvailable) : true
       merchant.offer = {
@@ -543,11 +589,6 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         merchant.markModified('gatewayConfigs')
       }
     }
-
-    const isPlatformRoot =
-      req.admin?.role === 'super_admin' ||
-      req.admin?.resellerId === 'admin_root' ||
-      req.admin?.resellerId === 'super_admin_root'
 
     if (isPlatformRoot && gatewayConfigs !== undefined) {
       const sanitized = sanitizeGatewayConfigs(gatewayConfigs)
@@ -1175,8 +1216,33 @@ export async function getAdminStats(req: AdminRequest, res: Response, next: Next
   }
 }
 
-// Get System Branding & Settings
-export async function getSystemConfig(_req: Request, res: Response, next: NextFunction) {
+function normalizeHostname(raw: unknown): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    .split(':')[0]
+    .replace(/^www\./, '')
+  return s
+}
+
+function normalizeResellerDomains(raw: unknown): string[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : []
+  const out = new Set<string>()
+  for (const item of list) {
+    const clean = normalizeHostname(item)
+    if (clean && clean.includes('.')) out.add(clean)
+  }
+  return Array.from(out)
+}
+
+// Get Public Branding (host-aware for white-label reseller domains)
+export async function getPublicBranding(req: Request, res: Response, next: NextFunction) {
   try {
     let configDoc = await SystemConfig.findOne()
     if (!configDoc) {
@@ -1190,16 +1256,40 @@ export async function getSystemConfig(_req: Request, res: Response, next: NextFu
         supportWhatsapp: '+1 (437) 577-8785',
       })
     }
+
+    const rawHost =
+      (typeof req.query.host === 'string' && req.query.host) ||
+      (typeof req.headers['x-forwarded-host'] === 'string' && req.headers['x-forwarded-host']) ||
+      req.headers.host ||
+      ''
+    const cleanHost = normalizeHostname(rawHost)
+
+    let matchedReseller: any = null
+    if (cleanHost && cleanHost !== 'pgxgateway.com' && cleanHost !== 'localhost' && cleanHost !== '127.0.0.1') {
+      matchedReseller = await ResellerConfig.findOne({
+        status: 'active',
+        domains: cleanHost,
+      })
+        .select('resellerId name branding')
+        .lean()
+    }
+
+    const isWhiteLabelDomain = Boolean(matchedReseller)
+    const rb = matchedReseller?.branding || {}
+
     res.status(200).json({
       success: true,
       data: {
-        siteName: configDoc.siteName,
-        logoUrl: configDoc.logoUrl,
-        faviconUrl: configDoc.faviconUrl,
-        supportEmail: configDoc.supportEmail,
-        supportPhone: configDoc.supportPhone,
-        supportTelegram: configDoc.supportTelegram,
-        supportWhatsapp: configDoc.supportWhatsapp,
+        isWhiteLabelDomain,
+        resellerId: matchedReseller?.resellerId || undefined,
+        siteName: rb.siteName || matchedReseller?.name || configDoc.siteName,
+        logoUrl: rb.logoUrl !== undefined && rb.logoUrl !== '' ? rb.logoUrl : configDoc.logoUrl,
+        faviconUrl: rb.faviconUrl || configDoc.faviconUrl,
+        primaryColor: rb.primaryColor || undefined,
+        supportEmail: rb.supportEmail || configDoc.supportEmail,
+        supportPhone: rb.supportPhone || configDoc.supportPhone,
+        supportTelegram: rb.supportTelegram || configDoc.supportTelegram,
+        supportWhatsapp: rb.supportWhatsapp || configDoc.supportWhatsapp,
         updatedAt: configDoc.updatedAt,
         onePayCheckout: {
           customCheckoutEnabled: Boolean(configDoc.onePay?.customCheckoutEnabled),
@@ -1210,6 +1300,11 @@ export async function getSystemConfig(_req: Request, res: Response, next: NextFu
   } catch (error) {
     next(error)
   }
+}
+
+// Get System Branding & Settings
+export async function getSystemConfig(req: Request, res: Response, next: NextFunction) {
+  return getPublicBranding(req, res, next)
 }
 
 // Update System Branding & Settings (Admin Only)
@@ -2226,7 +2321,16 @@ export async function getOnePayManualPayoutQueue(_req: AdminRequest, res: Respon
 // Create / Provision New Reseller Tenant (Super Admin Only)
 export async function createResellerTenant(req: AdminRequest, res: Response, next: NextFunction) {
   try {
-    const { name, email, password, merchantFeeRate, payoutTerms } = req.body
+    const {
+      name,
+      email,
+      password,
+      merchantFeeRate,
+      payoutTerms,
+      domains,
+      branding,
+      pricing,
+    } = req.body
 
     if (!name || !email || !password) {
       return res.status(400).json({
@@ -2265,13 +2369,27 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
       })
     }
 
-    // Enforce 9.0% hardwired platform fee floor
+    const normalizedDomains = normalizeResellerDomains(domains)
+    if (normalizedDomains.length > 0) {
+      const domainConflict = await ResellerConfig.findOne({ domains: { $in: normalizedDomains } }).lean()
+      if (domainConflict) {
+        return res.status(400).json({
+          success: false,
+          message: `One or more domains are already assigned to ${domainConflict.name || domainConflict.resellerId}.`,
+        })
+      }
+    }
+
+    const wholesalePctNum =
+      pricing?.wholesalePct !== undefined && !isNaN(Number(pricing.wholesalePct))
+        ? Math.max(0, Number(pricing.wholesalePct))
+        : 9.0
     const feeRateNum = parseFloat(merchantFeeRate)
-    const finalFeeRate = isNaN(feeRateNum) ? 12.0 : feeRateNum
-    if (finalFeeRate < 9.0) {
+    const finalFeeRate = isNaN(feeRateNum) ? Math.max(wholesalePctNum, 12.0) : feeRateNum
+    if (finalFeeRate < wholesalePctNum) {
       return res.status(400).json({
         success: false,
-        message: 'Merchant fee rate cannot be set lower than the hardwired 9.0% platform base fee.',
+        message: `Merchant fee rate cannot be set lower than the locked wholesale floor (${wholesalePctNum}%).`,
       })
     }
 
@@ -2288,6 +2406,26 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
     // Hash the password securely with bcrypt
     const passwordHash = await bcrypt.hash(password, 10)
 
+    const sanitizedPricing = {
+      wholesalePct: wholesalePctNum,
+      wholesaleFixedCents: Math.max(0, Math.round(Number(pricing?.wholesaleFixedCents ?? 0) || 0)),
+      setupFee: Math.max(0, Number(pricing?.setupFee ?? 1499) || 0),
+      monthlyFee: Math.max(0, Number(pricing?.monthlyFee ?? 499) || 0),
+      holdDays: Math.max(0, Math.round(Number(pricing?.holdDays ?? 14) || 0)),
+      reserveRate: Math.max(0, Number(pricing?.reserveRate ?? 10) || 0),
+      reserveDays: Math.max(0, Math.round(Number(pricing?.reserveDays ?? 60) || 0)),
+    }
+
+    const sanitizedBranding = {
+      siteName: typeof branding?.siteName === 'string' && branding.siteName.trim() ? branding.siteName.trim() : name.trim(),
+      logoUrl: typeof branding?.logoUrl === 'string' ? branding.logoUrl.trim() : '',
+      faviconUrl: typeof branding?.faviconUrl === 'string' ? branding.faviconUrl.trim() : '',
+      primaryColor: typeof branding?.primaryColor === 'string' ? branding.primaryColor.trim() : '',
+      supportEmail: typeof branding?.supportEmail === 'string' ? branding.supportEmail.trim() : normalizedEmail,
+      supportWhatsapp: typeof branding?.supportWhatsapp === 'string' ? branding.supportWhatsapp.trim() : '',
+      supportTelegram: typeof branding?.supportTelegram === 'string' ? branding.supportTelegram.trim() : '',
+    }
+
     const newReseller = await ResellerConfig.create({
       resellerId,
       name: name.trim(),
@@ -2295,9 +2433,12 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
       passwordHash,
       status: 'active',
       feeSettings: {
-        basePlatformFee: 9.0,
+        basePlatformFee: wholesalePctNum,
         merchantFeeRate: finalFeeRate,
       },
+      domains: normalizedDomains,
+      branding: sanitizedBranding,
+      pricing: sanitizedPricing,
       payoutTerms: payoutTerms ? payoutTerms.trim() : 'Weekly Wire / Crypto Transfer',
       createdBy: req.admin?.email || 'super_admin',
     })
@@ -2310,6 +2451,9 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
         name: newReseller.name,
         email: newReseller.email,
         feeSettings: newReseller.feeSettings,
+        domains: newReseller.domains,
+        branding: newReseller.branding,
+        pricing: newReseller.pricing,
         status: newReseller.status,
         payoutTerms: newReseller.payoutTerms,
         createdAt: newReseller.createdAt,
@@ -2324,7 +2468,7 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
 export async function getSuperAdminResellersList(req: AdminRequest, res: Response, next: NextFunction) {
   try {
     const resellers = await ResellerConfig.find({ role: { $ne: 'super_admin' } })
-      .select('resellerId name email status stripe.mode stripe.isConfigured feeSettings totalVolumeProcessed totalPlatformFeesEarned totalResellerProfit payoutTerms createdAt')
+      .select('resellerId name email status stripe.mode stripe.isConfigured feeSettings domains branding pricing totalVolumeProcessed totalPlatformFeesEarned totalResellerProfit payoutTerms createdAt')
       .sort({ createdAt: -1 })
 
     const hasRoot = resellers.some((r) => r.resellerId === 'admin_root')
@@ -2514,6 +2658,109 @@ export async function updateResellerFeeStructure(req: AdminRequest, res: Respons
       success: true,
       message: `Commercial terms updated: Super Admin ${baseFee.toFixed(1)}%, Merchant ${merchantRate.toFixed(1)}% (+${spread}% reseller margin spread).`,
       data: updated,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Update Reseller Domains, Branding, and Locked Wholesale Cost Pricing (Super Admin Only)
+export async function updateResellerTenantConfig(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const { resellerId } = req.params
+    const { domains, branding, pricing } = req.body as {
+      domains?: string[] | string
+      branding?: Record<string, unknown>
+      pricing?: Record<string, unknown>
+    }
+
+    const reseller = await ResellerConfig.findOne({ resellerId })
+    if (!reseller) {
+      return res.status(404).json({ success: false, message: 'Reseller tenant not found.' })
+    }
+
+    if (domains !== undefined) {
+      const normalizedDomains = normalizeResellerDomains(domains)
+      if (normalizedDomains.length > 0) {
+        const conflict = await ResellerConfig.findOne({
+          resellerId: { $ne: resellerId },
+          domains: { $in: normalizedDomains },
+        }).lean()
+        if (conflict) {
+          return res.status(400).json({
+            success: false,
+            message: `Domain conflict with ${conflict.name || conflict.resellerId}.`,
+          })
+        }
+      }
+      reseller.domains = normalizedDomains
+    }
+
+    if (branding && typeof branding === 'object') {
+      reseller.branding = {
+        ...(reseller.branding || {}),
+        ...(typeof branding.siteName === 'string' ? { siteName: branding.siteName.trim() } : {}),
+        ...(typeof branding.logoUrl === 'string' ? { logoUrl: branding.logoUrl.trim() } : {}),
+        ...(typeof branding.faviconUrl === 'string' ? { faviconUrl: branding.faviconUrl.trim() } : {}),
+        ...(typeof branding.primaryColor === 'string' ? { primaryColor: branding.primaryColor.trim() } : {}),
+        ...(typeof branding.supportEmail === 'string' ? { supportEmail: branding.supportEmail.trim() } : {}),
+        ...(typeof branding.supportWhatsapp === 'string' ? { supportWhatsapp: branding.supportWhatsapp.trim() } : {}),
+        ...(typeof branding.supportTelegram === 'string' ? { supportTelegram: branding.supportTelegram.trim() } : {}),
+      }
+    }
+
+    if (pricing && typeof pricing === 'object') {
+      const nextWholesalePct =
+        pricing.wholesalePct !== undefined && !isNaN(Number(pricing.wholesalePct))
+          ? Math.max(0, Number(pricing.wholesalePct))
+          : (reseller.pricing?.wholesalePct ?? reseller.feeSettings.basePlatformFee)
+      reseller.pricing = {
+        ...(reseller.pricing || {}),
+        wholesalePct: nextWholesalePct,
+        wholesaleFixedCents:
+          pricing.wholesaleFixedCents !== undefined && !isNaN(Number(pricing.wholesaleFixedCents))
+            ? Math.max(0, Math.round(Number(pricing.wholesaleFixedCents)))
+            : (reseller.pricing?.wholesaleFixedCents ?? 0),
+        setupFee:
+          pricing.setupFee !== undefined && !isNaN(Number(pricing.setupFee))
+            ? Math.max(0, Number(pricing.setupFee))
+            : (reseller.pricing?.setupFee ?? 1499),
+        monthlyFee:
+          pricing.monthlyFee !== undefined && !isNaN(Number(pricing.monthlyFee))
+            ? Math.max(0, Number(pricing.monthlyFee))
+            : (reseller.pricing?.monthlyFee ?? 499),
+        holdDays:
+          pricing.holdDays !== undefined && !isNaN(Number(pricing.holdDays))
+            ? Math.max(0, Math.round(Number(pricing.holdDays)))
+            : (reseller.pricing?.holdDays ?? 14),
+        reserveRate:
+          pricing.reserveRate !== undefined && !isNaN(Number(pricing.reserveRate))
+            ? Math.max(0, Number(pricing.reserveRate))
+            : (reseller.pricing?.reserveRate ?? 10),
+        reserveDays:
+          pricing.reserveDays !== undefined && !isNaN(Number(pricing.reserveDays))
+            ? Math.max(0, Math.round(Number(pricing.reserveDays)))
+            : (reseller.pricing?.reserveDays ?? 60),
+      }
+      reseller.feeSettings.basePlatformFee = nextWholesalePct
+      if (reseller.feeSettings.merchantFeeRate < nextWholesalePct) {
+        reseller.feeSettings.merchantFeeRate = nextWholesalePct
+      }
+    }
+
+    await reseller.save()
+
+    return res.status(200).json({
+      success: true,
+      message: `White-label domain, branding, and locked wholesale pricing updated for ${reseller.name || reseller.resellerId}.`,
+      data: {
+        resellerId: reseller.resellerId,
+        name: reseller.name,
+        domains: reseller.domains,
+        branding: reseller.branding,
+        pricing: reseller.pricing,
+        feeSettings: reseller.feeSettings,
+      },
     })
   } catch (error) {
     next(error)
@@ -3296,6 +3543,78 @@ export async function markMerchantMonthlyPaid(req: AdminRequest, res: Response, 
         merchantId: String(merchant._id),
         accountMode: merchant.accountMode,
         subscription: merchant.subscription,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = String(val ?? '')
+  return `"${s.replace(/"/g, '""')}"`
+}
+
+/**
+ * Super Admin: List consented & transaction leads with filter and optional CSV export.
+ */
+export async function getAdminLeads(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const { resellerId, consentedOnly, search, format } = req.query
+    const filter: Record<string, unknown> = {}
+
+    if (resellerId && resellerId !== 'all') {
+      const target = String(resellerId).trim()
+      if (target.toLowerCase() === 'admin_root') {
+        filter.$or = [{ resellerId: 'admin_root' }, { resellerId: '' }, { resellerId: null }]
+      } else {
+        filter.resellerId = new RegExp(`^${target}$`, 'i')
+      }
+    }
+
+    if (consentedOnly === 'true') {
+      filter.consentMarketing = true
+    }
+
+    if (search && typeof search === 'string' && search.trim()) {
+      const rx = new RegExp(search.trim(), 'i')
+      filter.$and = [
+        ...(Array.isArray(filter.$and) ? filter.$and : []),
+        {
+          $or: [{ name: rx }, { email: rx }, { phone: rx }, { merchantRefId: rx }],
+        },
+      ]
+    }
+
+    const leads = await Lead.find(filter).sort({ lastTransactionAt: -1 }).limit(1000).lean()
+
+    if (format === 'csv') {
+      const header = ['Name', 'Email', 'Phone', 'ConsentMarketing', 'ConsentVersion', 'ResellerId', 'MerchantRefId', 'TransactionsCount', 'LastActivity'].join(',')
+      const rows = leads.map((l) =>
+        [
+          escapeCsvCell(l.name),
+          escapeCsvCell(l.email),
+          escapeCsvCell(l.phone),
+          l.consentMarketing ? 'YES' : 'NO',
+          escapeCsvCell(l.consentTextVersion),
+          escapeCsvCell(l.resellerId),
+          escapeCsvCell(l.merchantRefId),
+          Array.isArray(l.transactionIds) ? l.transactionIds.length : 0,
+          escapeCsvCell(l.lastTransactionAt ? new Date(l.lastTransactionAt).toISOString() : ''),
+        ].join(',')
+      )
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+      res.setHeader('Content-Disposition', 'attachment; filename="pgx-leads.csv"')
+      return res.status(200).send([header, ...rows].join('\n'))
+    }
+
+    const consentedCount = leads.filter((l) => l.consentMarketing).length
+    return res.status(200).json({
+      success: true,
+      data: {
+        total: leads.length,
+        consentedCount,
+        leads,
       },
     })
   } catch (error) {
