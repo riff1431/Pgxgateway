@@ -1614,6 +1614,22 @@ export async function getAdminTransactions(req: AdminRequest, res: Response, nex
       andConditions.push({ status })
     }
 
+    if (req.query.hideIncomplete === 'true') {
+      const incompleteRegex =
+        /(expired|incomplete|abandon|authentication_incomplete|requires_action|not completed|canceled|cancelled)/i
+      andConditions.push({
+        $nor: [
+          {
+            status: 'failed',
+            $or: [
+              { 'metadata.failureReason': incompleteRegex },
+              { 'metadata.declineCode': incompleteRegex },
+            ],
+          },
+        ],
+      })
+    }
+
     if (refId && typeof refId === 'string') {
       andConditions.push({ merchantRefId: refId.toUpperCase().trim() })
     }
