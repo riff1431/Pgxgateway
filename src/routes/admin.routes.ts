@@ -21,6 +21,9 @@ import {
   updateResellerStripeConfig,
   getAdminTransactions,
   getPaymentDueLedger,
+  getClientsDueLedger,
+  waiveMerchantMonthlyFee,
+  markMerchantMonthlyPaid,
   getSuperAdminAnalytics,
   markMerchantPayout,
   getMerchantPayoutSources,
@@ -79,6 +82,9 @@ router.get('/stripe-config', getResellerStripeConfig)
 router.patch('/stripe-config', updateResellerStripeConfig)
 router.get('/transactions', getAdminTransactions)
 router.get('/payment-due', superAdminOnly, getPaymentDueLedger)
+router.get('/clients-due', superAdminOnly, getClientsDueLedger)
+router.patch('/applications/:id/monthly-waive', superAdminOnly, waiveMerchantMonthlyFee)
+router.post('/applications/:id/monthly-mark-paid', superAdminOnly, markMerchantMonthlyPaid)
 router.post('/transactions/reconcile-pending', platformAdminOnly, handleReconcilePendingTransactions)
 router.get('/super-analytics', superAdminOnly, getSuperAdminAnalytics)
 router.post('/merchants/:merchantId/payout', markMerchantPayout)

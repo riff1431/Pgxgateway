@@ -15,7 +15,14 @@ import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../ser
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 import { triggerManualSubscriptionCycle, runDailyReserveAndHoldEvaluation } from '../services/cron.service.js'
-import { executeMerchantMonthlyCharge } from '../services/subscription.service.js'
+import {
+  executeMerchantMonthlyCharge,
+  evaluateMonthlyMaintenanceGraceAndSuspensions,
+  resolveEffectiveMonthlyFee,
+  resolveMerchantLiveAnchorDate,
+  resolveMerchantNextMonthlyDueDate,
+  THIRTY_DAYS_MS,
+} from '../services/subscription.service.js'
 import {
   createNowPaymentsPayout,
   getNowPaymentsCustodyBalance,
@@ -428,7 +435,19 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           maxTestAmount: 100,
         }
       } else {
+        const nowLive = new Date()
         merchant.accountMode = 'live'
+        merchant.liveActivatedAt = merchant.liveActivatedAt || nowLive
+        const effectiveMonthly = resolveEffectiveMonthlyFee(merchant as any)
+        merchant.subscription = {
+          ...(merchant.subscription || { autoRenew: true }),
+          status: merchant.subscription?.status && merchant.subscription.status !== 'none' ? merchant.subscription.status : 'active',
+          monthlyFee: effectiveMonthly,
+          nextBillingDate:
+            merchant.subscription?.nextBillingDate ||
+            new Date(merchant.liveActivatedAt.getTime() + THIRTY_DAYS_MS),
+          autoRenew: merchant.subscription?.autoRenew ?? true,
+        }
         merchant.trial = {
           isActive: false,
           startedAt: merchant.trial?.startedAt,
@@ -751,7 +770,19 @@ export async function convertMerchantToLive(req: AdminRequest, res: Response, ne
     }
 
     const priorSetupAccLive = resolveMerchantSetupFeeAccounting(merchant)
+    const nowLiveAt = new Date()
     merchant.accountMode = 'live'
+    merchant.liveActivatedAt = merchant.liveActivatedAt || nowLiveAt
+    const effectiveMonthlyLive = resolveEffectiveMonthlyFee(merchant as any)
+    merchant.subscription = {
+      ...(merchant.subscription || { autoRenew: true }),
+      status: merchant.subscription?.status && merchant.subscription.status !== 'none' ? merchant.subscription.status : 'active',
+      monthlyFee: effectiveMonthlyLive,
+      nextBillingDate:
+        merchant.subscription?.nextBillingDate ||
+        new Date(merchant.liveActivatedAt.getTime() + THIRTY_DAYS_MS),
+      autoRenew: merchant.subscription?.autoRenew ?? true,
+    }
     merchant.trial = {
       isActive: false,
       startedAt: merchant.trial?.startedAt,
@@ -1781,9 +1812,14 @@ export async function getSuperAdminAnalytics(req: Request, res: Response, next: 
         paidSetupMerchantsCount += 1
       }
 
-      // Monthly recurring: count ONLY genuinely active subscriptions with a real fee
+      // Monthly recurring: count ONLY actually collected monthly payments (never before 30-day collection or if waived)
       const mFee = Number(m.subscription?.monthlyFee || 0)
-      if (m.subscription?.status === 'active' && mFee > 0) {
+      if (
+        m.subscription?.status === 'active' &&
+        m.subscription?.waived !== true &&
+        Boolean(m.subscription?.lastBilledDate) &&
+        mFee > 0
+      ) {
         if (!startDate || inRange(m.subscription?.lastBilledDate)) {
           totalMonthlyRecurring += mFee
           activeSubscriptionsCount += 1
@@ -2986,6 +3022,265 @@ export async function getPaymentDueLedger(req: AdminRequest, res: Response, next
     return res.status(200).json({
       success: true,
       data: schedule,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Super Admin "Clients Due" Ledger:
+ * Lists merchants with monthly maintenance fees due now (48h grace), suspended, upcoming (30d from live), or waived.
+ */
+export async function getClientsDueLedger(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const now = new Date()
+    await evaluateMonthlyMaintenanceGraceAndSuspensions(now)
+
+    const { resellerId } = req.query
+    const filter: Record<string, unknown> = {
+      accountMode: { $in: ['live', 'suspended'] },
+    }
+
+    if (resellerId && resellerId !== 'all') {
+      const target = String(resellerId).trim()
+      if (target.toLowerCase() === 'admin_root') {
+        filter.$or = [
+          { resellerId: 'admin_root' },
+          { resellerId: { $exists: false } },
+          { resellerId: null },
+          { resellerId: '' },
+        ]
+      } else {
+        filter.resellerId = new RegExp(`^${target}$`, 'i')
+      }
+    }
+
+    const merchants = await Merchant.find(filter)
+      .select(
+        '_id refId fullName legalName businessEmail resellerId accountMode liveActivatedAt setupPaidAt offer subscription createdAt updatedAt'
+      )
+      .sort({ createdAt: -1 })
+      .lean()
+
+    const items = merchants
+      .map((m) => {
+        const monthlyFee = resolveEffectiveMonthlyFee(m as any)
+        const liveSince = resolveMerchantLiveAnchorDate(m as any)
+        const nextDueDate = resolveMerchantNextMonthlyDueDate(m as any)
+        const isWaived = Boolean(m.subscription?.waived)
+        const isSuspended =
+          m.accountMode === 'suspended' || m.subscription?.status === 'suspended'
+        const isPastDue = !isWaived && !isSuspended && m.subscription?.status === 'past_due'
+        const graceEnd = m.subscription?.gracePeriodEnd
+          ? new Date(m.subscription.gracePeriodEnd)
+          : null
+
+        const bucket: 'due_now' | 'suspended' | 'upcoming' | 'waived' = isWaived
+          ? 'waived'
+          : isSuspended
+            ? 'suspended'
+            : isPastDue || nextDueDate.getTime() <= now.getTime()
+              ? 'due_now'
+              : 'upcoming'
+
+        const daysUntilDue = Math.ceil((nextDueDate.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
+        const hoursRemainingGrace =
+          graceEnd && graceEnd.getTime() > now.getTime()
+            ? Math.max(0, Math.ceil((graceEnd.getTime() - now.getTime()) / (60 * 60 * 1000)))
+            : 0
+
+        return {
+          merchantId: String(m._id),
+          merchantRefId: m.refId || 'PGX',
+          merchantName: (m.legalName || m.fullName || '').trim() || 'Direct Merchant',
+          merchantEmail: m.businessEmail,
+          resellerId: m.resellerId || 'admin_root',
+          accountMode: m.accountMode || 'live',
+          monthlyFee,
+          liveSince: liveSince.toISOString(),
+          nextDueDate: nextDueDate.toISOString(),
+          lastBilledDate: m.subscription?.lastBilledDate
+            ? new Date(m.subscription.lastBilledDate).toISOString()
+            : null,
+          gracePeriodEnd: graceEnd ? graceEnd.toISOString() : null,
+          hoursRemainingGrace,
+          daysUntilDue,
+          waived: isWaived,
+          waivedAt: m.subscription?.waivedAt
+            ? new Date(m.subscription.waivedAt).toISOString()
+            : null,
+          waivedReason: m.subscription?.waivedReason || '',
+          bucket,
+        }
+      })
+      .filter((item) => item.monthlyFee > 0 || item.waived)
+
+    const sumFee = (arr: typeof items) =>
+      Math.round(arr.reduce((s, i) => s + i.monthlyFee, 0) * 100) / 100
+
+    const dueNow = items.filter((i) => i.bucket === 'due_now')
+    const suspended = items.filter((i) => i.bucket === 'suspended')
+    const upcoming = items
+      .filter((i) => i.bucket === 'upcoming')
+      .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime())
+    const waived = items.filter((i) => i.bucket === 'waived')
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        summary: {
+          dueNowTotal: sumFee(dueNow),
+          dueNowCount: dueNow.length,
+          suspendedTotal: sumFee(suspended),
+          suspendedCount: suspended.length,
+          upcomingTotal: sumFee(upcoming),
+          upcomingCount: upcoming.length,
+          waivedCount: waived.length,
+        },
+        items: [...dueNow, ...suspended, ...upcoming, ...waived],
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Super Admin: Waive or un-waive a merchant's monthly maintenance fee.
+ * Waiving clears any 48h grace warning and restores accountMode = 'live' if suspended.
+ */
+export async function waiveMerchantMonthlyFee(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params
+    const { waived = true, reason } = req.body as { waived?: boolean; reason?: string }
+
+    const merchant = await Merchant.findById(id)
+    if (!merchant) {
+      return res.status(404).json({ success: false, message: 'Merchant not found.' })
+    }
+
+    const monthlyFee = resolveEffectiveMonthlyFee(merchant as any)
+    const now = new Date()
+
+    if (waived) {
+      merchant.subscription = {
+        ...(merchant.subscription || { autoRenew: true, monthlyFee }),
+        status: 'active',
+        monthlyFee,
+        waived: true,
+        waivedAt: now,
+        waivedReason:
+          (typeof reason === 'string' && reason.trim()) ||
+          `Waived by ${req.admin?.email || 'Super Admin'}`,
+        gracePeriodStart: undefined,
+        gracePeriodEnd: undefined,
+        suspendedAt: undefined,
+        suspendedReason: undefined,
+        autoRenew: merchant.subscription?.autoRenew ?? true,
+      }
+      if (merchant.accountMode === 'suspended') {
+        merchant.accountMode = 'live'
+      }
+    } else {
+      const nextDue =
+        merchant.subscription?.nextBillingDate &&
+        new Date(merchant.subscription.nextBillingDate).getTime() > now.getTime()
+          ? merchant.subscription.nextBillingDate
+          : new Date(now.getTime() + THIRTY_DAYS_MS)
+      merchant.subscription = {
+        ...(merchant.subscription || { autoRenew: true, monthlyFee }),
+        status: 'active',
+        monthlyFee,
+        waived: false,
+        waivedAt: undefined,
+        waivedReason: undefined,
+        nextBillingDate: nextDue,
+        autoRenew: merchant.subscription?.autoRenew ?? true,
+      }
+    }
+
+    await merchant.save()
+
+    return res.status(200).json({
+      success: true,
+      message: waived
+        ? `Monthly maintenance fee waived for ${merchant.legalName || merchant.fullName}.`
+        : `Monthly maintenance billing resumed for ${merchant.legalName || merchant.fullName}.`,
+      data: {
+        merchantId: String(merchant._id),
+        accountMode: merchant.accountMode,
+        subscription: merchant.subscription,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Super Admin: Manually mark a merchant's monthly maintenance fee as paid,
+ * advancing nextBillingDate by 30 days and restoring suspended gateways.
+ */
+export async function markMerchantMonthlyPaid(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params
+    const merchant = await Merchant.findById(id)
+    if (!merchant) {
+      return res.status(404).json({ success: false, message: 'Merchant not found.' })
+    }
+
+    const monthlyFee = resolveEffectiveMonthlyFee(merchant as any)
+    const now = new Date()
+    const nextBillingDate = new Date(now.getTime() + THIRTY_DAYS_MS)
+
+    merchant.subscription = {
+      ...(merchant.subscription || { autoRenew: true, monthlyFee }),
+      status: 'active',
+      monthlyFee,
+      lastBilledDate: now,
+      nextBillingDate,
+      gracePeriodStart: undefined,
+      gracePeriodEnd: undefined,
+      suspendedAt: undefined,
+      suspendedReason: undefined,
+      waived: false,
+      autoRenew: merchant.subscription?.autoRenew ?? true,
+    }
+    if (merchant.accountMode === 'suspended') {
+      merchant.accountMode = 'live'
+    }
+    await merchant.save()
+
+    const invoiceNumber = `INV-MAINT-MANUAL-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+    await Invoice.create({
+      invoiceNumber,
+      merchantId: merchant._id,
+      merchantName: merchant.legalName || merchant.fullName,
+      merchantEmail: merchant.businessEmail,
+      resellerId: merchant.resellerId || 'admin_root',
+      billingCycleStart: now,
+      billingCycleEnd: nextBillingDate,
+      eligibleVolume: 0,
+      feeRate: 0,
+      payableAmount: monthlyFee,
+      surchargeAmount: 0,
+      invoiceType: 'monthly_maintenance',
+      status: 'paid',
+      dueDate: now,
+      paidAt: now,
+      paymentMethod: 'manual',
+      adminNotes: `Marked paid by ${req.admin?.email || 'Super Admin'} via Clients Due ledger.`,
+    })
+
+    return res.status(200).json({
+      success: true,
+      message: `Monthly fee ($${monthlyFee.toFixed(2)}) marked paid. Next due: ${nextBillingDate.toLocaleDateString()}.`,
+      data: {
+        merchantId: String(merchant._id),
+        accountMode: merchant.accountMode,
+        subscription: merchant.subscription,
+      },
     })
   } catch (error) {
     next(error)

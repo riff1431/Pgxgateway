@@ -19,6 +19,159 @@ export function parseMonthlyFee(raw?: string): number {
   return isNaN(parsed) || parsed <= 0 ? 99.0 : parsed
 }
 
+export const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000
+export const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000
+
+export function resolveMerchantLiveAnchorDate(merchant: {
+  liveActivatedAt?: Date | string
+  setupPaidAt?: Date | string
+  updatedAt?: Date | string
+  createdAt?: Date | string
+}): Date {
+  const raw = merchant.liveActivatedAt || merchant.setupPaidAt || merchant.updatedAt || merchant.createdAt
+  const d = raw ? new Date(raw) : new Date()
+  return isNaN(d.getTime()) ? new Date() : d
+}
+
+export function resolveMerchantNextMonthlyDueDate(merchant: {
+  liveActivatedAt?: Date | string
+  setupPaidAt?: Date | string
+  updatedAt?: Date | string
+  createdAt?: Date | string
+  subscription?: { nextBillingDate?: Date | string }
+}): Date {
+  if (merchant.subscription?.nextBillingDate) {
+    const d = new Date(merchant.subscription.nextBillingDate)
+    if (!isNaN(d.getTime())) return d
+  }
+  const anchor = resolveMerchantLiveAnchorDate(merchant)
+  return new Date(anchor.getTime() + THIRTY_DAYS_MS)
+}
+
+export function resolveEffectiveMonthlyFee(merchant: {
+  subscription?: { monthlyFee?: number }
+  offer?: { monthlyFee?: string }
+}): number {
+  if (merchant.offer?.monthlyFee !== undefined && String(merchant.offer.monthlyFee).trim() !== '') {
+    const raw = String(merchant.offer.monthlyFee).trim()
+    const parsed = parseFloat(raw.replace(/[^0-9.]/g, ''))
+    if (!isNaN(parsed) && parsed >= 0) return parsed
+  }
+  const subFee = Number(merchant.subscription?.monthlyFee ?? 0)
+  return !isNaN(subFee) && subFee >= 0 ? subFee : 0
+}
+
+/**
+ * Evaluates 30-day live anniversary monthly fees:
+ * - When nextBillingDate <= now (and unpaid & not waived): enters 48-hour grace ('past_due') and notifies merchant + admin.
+ * - When gracePeriodEnd <= now (and still unpaid & not waived): auto-suspends gateway (accountMode = 'suspended').
+ */
+export async function evaluateMonthlyMaintenanceGraceAndSuspensions(now = new Date()): Promise<{
+  enteredGrace: number
+  suspended: number
+}> {
+  const merchants = await Merchant.find({
+    accountMode: { $in: ['live', 'suspended'] },
+    'subscription.waived': { $ne: true },
+  })
+
+  let enteredGrace = 0
+  let suspended = 0
+
+  for (const m of merchants) {
+    const monthlyFee = resolveEffectiveMonthlyFee(m as any)
+    if (monthlyFee <= 0) continue
+
+    const dueAt = resolveMerchantNextMonthlyDueDate(m as any)
+    const lastBilled = m.subscription?.lastBilledDate ? new Date(m.subscription.lastBilledDate) : null
+    const alreadyPaidCurrentCycle = Boolean(lastBilled && lastBilled.getTime() >= dueAt.getTime())
+    if (alreadyPaidCurrentCycle) continue
+
+    // 1. Live merchant reached 30-day due date -> enter 48-hour grace
+    if (m.accountMode === 'live' && dueAt.getTime() <= now.getTime() && m.subscription?.status !== 'past_due') {
+      const graceEnd = new Date(now.getTime() + FORTY_EIGHT_HOURS_MS)
+      m.subscription = {
+        ...(m.subscription || { autoRenew: true, monthlyFee }),
+        status: 'past_due',
+        monthlyFee,
+        nextBillingDate: dueAt,
+        gracePeriodStart: now,
+        gracePeriodEnd: graceEnd,
+        autoRenew: m.subscription?.autoRenew ?? true,
+      }
+      await m.save()
+      enteredGrace += 1
+
+      await Notification.create({
+        merchantId: m._id,
+        title: 'Monthly Maintenance Fee Due — 48 Hours Remaining',
+        content: `Your monthly maintenance fee of $${monthlyFee.toFixed(2)} is due. Please complete payment within 48 hours to avoid automatic gateway suspension.`,
+        type: 'payment',
+      })
+
+      emitToMerchant(String(m._id), WS_EVENTS.NEW_NOTIFICATION, {
+        title: 'Monthly Maintenance Fee Due (48h Grace)',
+        message: `Your $${monthlyFee.toFixed(2)} monthly maintenance fee is due. Pay within 48 hours to keep your live gateway active.`,
+        type: 'payment',
+        priority: 'high',
+      })
+
+      emitToAdmins(WS_EVENTS.PAYMENT_RECEIVED, {
+        type: 'client_monthly_due',
+        merchantId: String(m._id),
+        merchantName: m.legalName || m.fullName,
+        amount: monthlyFee,
+        gracePeriodEnd: graceEnd.toISOString(),
+      })
+      continue
+    }
+
+    // 2. 48-hour grace expired -> suspend gateway
+    const graceEnd = m.subscription?.gracePeriodEnd ? new Date(m.subscription.gracePeriodEnd) : null
+    if (
+      m.accountMode === 'live' &&
+      m.subscription?.status === 'past_due' &&
+      graceEnd &&
+      graceEnd.getTime() <= now.getTime()
+    ) {
+      m.accountMode = 'suspended'
+      m.subscription = {
+        ...(m.subscription || { autoRenew: true, monthlyFee }),
+        status: 'suspended',
+        monthlyFee,
+        suspendedAt: now,
+        suspendedReason: 'Monthly maintenance fee unpaid after 48-hour grace period',
+        autoRenew: m.subscription?.autoRenew ?? true,
+      }
+      await m.save()
+      suspended += 1
+
+      await Notification.create({
+        merchantId: m._id,
+        title: 'Gateway Paused — Monthly Maintenance Fee Overdue',
+        content: `Your live gateway has been automatically paused because the $${monthlyFee.toFixed(2)} monthly maintenance fee remained unpaid past the 48-hour grace window. Pay now to reactivate immediately.`,
+        type: 'system',
+      })
+
+      emitToMerchant(String(m._id), WS_EVENTS.NEW_NOTIFICATION, {
+        title: 'Gateway Paused (Monthly Fee Overdue)',
+        message: `Your live gateway is paused until your $${monthlyFee.toFixed(2)} monthly maintenance fee is paid.`,
+        type: 'system',
+        priority: 'high',
+      })
+
+      emitToAdmins(WS_EVENTS.PAYMENT_RECEIVED, {
+        type: 'client_monthly_suspended',
+        merchantId: String(m._id),
+        merchantName: m.legalName || m.fullName,
+        amount: monthlyFee,
+      })
+    }
+  }
+
+  return { enteredGrace, suspended }
+}
+
 export interface ChargeResult {
   merchantId: string
   merchantName: string
@@ -295,6 +448,7 @@ export async function runDailySubscriptionCycle(): Promise<{
 }> {
   console.log('[Subscription Engine] Starting daily maintenance billing evaluation...')
   const now = new Date()
+  await evaluateMonthlyMaintenanceGraceAndSuspensions(now)
 
   // Find merchants that are active/past_due with autoRenew=true and nextBillingDate <= now
   const dueMerchants = await Merchant.find({

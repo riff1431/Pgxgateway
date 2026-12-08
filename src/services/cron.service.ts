@@ -1,5 +1,8 @@
 import cron from 'node-cron'
-import { runDailySubscriptionCycle } from './subscription.service.js'
+import {
+  evaluateMonthlyMaintenanceGraceAndSuspensions,
+  runDailySubscriptionCycle,
+} from './subscription.service.js'
 import { Transaction } from '../models/Transaction.js'
 import { Merchant } from '../models/Merchant.js'
 import { emitToMerchant, WS_EVENTS } from './socket.service.js'
@@ -126,6 +129,20 @@ export function initCronJobs() {
   })
 
   console.log('[Cron Service] Registered 5-Minute Proactive Stripe Bridge Health & Alert Monitor.')
+
+  // Evaluate 30-day monthly fee grace & 48h auto-suspension every 30 minutes
+  cron.schedule('*/30 * * * *', async () => {
+    try {
+      const res = await evaluateMonthlyMaintenanceGraceAndSuspensions()
+      if (res.enteredGrace > 0 || res.suspended > 0) {
+        console.log(
+          `[Cron Service] Monthly fee grace/suspension check: enteredGrace=${res.enteredGrace}, suspended=${res.suspended}`
+        )
+      }
+    } catch (error) {
+      console.error('[Cron Service] Error evaluating monthly fee grace/suspensions:', error)
+    }
+  })
 }
 
 export async function triggerManualSubscriptionCycle() {

@@ -124,6 +124,7 @@ export interface IMerchant extends Document {
 
   // 24-Hour Trial & Live Account Mode
   accountMode?: 'trial' | 'live' | 'suspended'
+  liveActivatedAt?: Date
   trial?: {
     isActive: boolean
     startedAt?: Date
@@ -162,7 +163,7 @@ export interface IMerchant extends Document {
 
   // Monthly Recurring Maintenance Subscription
   subscription?: {
-    status: 'active' | 'past_due' | 'canceled' | 'none'
+    status: 'active' | 'past_due' | 'canceled' | 'suspended' | 'none'
     monthlyFee: number
     nextBillingDate?: Date
     lastBilledDate?: Date
@@ -170,7 +171,13 @@ export interface IMerchant extends Document {
     paymentMethodId?: string
     autoRenew: boolean
     failureCount?: number
+    gracePeriodStart?: Date
     gracePeriodEnd?: Date
+    waived?: boolean
+    waivedAt?: Date
+    waivedReason?: string
+    suspendedAt?: Date
+    suspendedReason?: string
   }
 
   // Crypto Payment Transfer Submission
@@ -455,6 +462,7 @@ const MerchantSchema = new Schema<IMerchant>(
       default: 'trial',
       index: true,
     },
+    liveActivatedAt: { type: Date },
     trial: {
       isActive: { type: Boolean, default: false },
       startedAt: { type: Date },
@@ -506,7 +514,7 @@ const MerchantSchema = new Schema<IMerchant>(
     subscription: {
       status: {
         type: String,
-        enum: ['active', 'past_due', 'canceled', 'none'],
+        enum: ['active', 'past_due', 'canceled', 'suspended', 'none'],
         default: 'none',
         index: true,
       },
@@ -517,7 +525,13 @@ const MerchantSchema = new Schema<IMerchant>(
       paymentMethodId: { type: String, trim: true },
       autoRenew: { type: Boolean, default: true },
       failureCount: { type: Number, default: 0 },
+      gracePeriodStart: { type: Date },
       gracePeriodEnd: { type: Date },
+      waived: { type: Boolean, default: false },
+      waivedAt: { type: Date },
+      waivedReason: { type: String, trim: true },
+      suspendedAt: { type: Date },
+      suspendedReason: { type: String, trim: true },
     },
 
     // Crypto Payment Transfer Details
