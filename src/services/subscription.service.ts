@@ -102,6 +102,32 @@ export async function evaluateMonthlyMaintenanceGraceAndSuspensions(now = new Da
       await m.save()
       enteredGrace += 1
 
+      const existingOpenInvoice = await Invoice.findOne({
+        merchantId: m._id,
+        invoiceType: 'monthly_maintenance',
+        status: { $in: ['issued', 'overdue'] },
+      })
+      if (!existingOpenInvoice) {
+        await Invoice.create({
+          invoiceNumber: generateMaintenanceInvoiceNumber(),
+          merchantId: m._id,
+          merchantName: m.legalName || m.fullName,
+          merchantEmail: m.businessEmail,
+          resellerId: m.resellerId || 'admin_root',
+          billingCycleStart: m.subscription?.lastBilledDate || resolveMerchantLiveAnchorDate(m as any),
+          billingCycleEnd: dueAt,
+          eligibleVolume: 0,
+          feeRate: 0,
+          payableAmount: monthlyFee,
+          surchargeAmount: 0,
+          invoiceType: 'monthly_maintenance',
+          status: 'issued',
+          dueDate: graceEnd,
+          paymentMethod: 'stripe',
+          adminNotes: `30-day monthly maintenance fee ($${monthlyFee.toFixed(2)}). Due within 48 hours before gateway auto-pause.`,
+        })
+      }
+
       await Notification.create({
         merchantId: m._id,
         title: 'Monthly Maintenance Fee Due — 48 Hours Remaining',

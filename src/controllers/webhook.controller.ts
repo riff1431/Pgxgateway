@@ -1541,6 +1541,31 @@ async function processWeeklyInvoiceSettlement(params: {
     invoice.stripeSessionId = params.stripeSessionId
     await invoice.save()
 
+    if (invoice.invoiceType === 'monthly_maintenance') {
+      const nowPaid = new Date()
+      const nextDue = new Date(nowPaid.getTime() + 30 * 24 * 60 * 60 * 1000)
+      const merchantDoc = await Merchant.findById(invoice.merchantId)
+      if (merchantDoc) {
+        merchantDoc.subscription = {
+          ...(merchantDoc.subscription || { autoRenew: true, monthlyFee: invoice.payableAmount || 99 }),
+          status: 'active',
+          monthlyFee: merchantDoc.subscription?.monthlyFee || invoice.payableAmount || 99,
+          lastBilledDate: nowPaid,
+          nextBillingDate: nextDue,
+          gracePeriodStart: undefined,
+          gracePeriodEnd: undefined,
+          suspendedAt: undefined,
+          suspendedReason: undefined,
+          waived: false,
+          autoRenew: merchantDoc.subscription?.autoRenew ?? true,
+        }
+        if (merchantDoc.accountMode === 'suspended') {
+          merchantDoc.accountMode = 'live'
+        }
+        await merchantDoc.save()
+      }
+    }
+
     if (invoice.resellerId && invoice.resellerId !== 'admin_root' && invoice.resellerShareAmount > 0) {
       await ResellerConfig.findOneAndUpdate(
         { resellerId: invoice.resellerId },
