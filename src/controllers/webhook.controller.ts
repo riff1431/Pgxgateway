@@ -24,7 +24,7 @@ import {
   findRotatorBridgeTargetById,
 } from '../services/stripeRotator.service.js'
 import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
-import { resolveTransactionFeeBreakdown } from '../utils/ledgerMath.js'
+import { addBusinessDays, resolveTransactionFeeBreakdown } from '../utils/ledgerMath.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -315,8 +315,9 @@ async function processSuccessfulCheckout(
   const merchantNetCents = Math.max(0, grossCents - resellerFeeCents)
   const merchantNetAmount = merchantNetCents / 100
 
-  const settlementEligibleAt = new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000)
-  const rollingReserveReleaseAt = new Date(Date.now() + reserveDays * 24 * 60 * 60 * 1000)
+  const nowSettlement = new Date()
+  const settlementEligibleAt = addBusinessDays(nowSettlement, holdDays)
+  const rollingReserveReleaseAt = addBusinessDays(nowSettlement, reserveDays)
 
   // Generate readable unique transaction ID
   const txnIdSuffix = crypto.randomBytes(3).toString('hex').toUpperCase()
@@ -922,8 +923,9 @@ async function settleGatewayTransaction(
   const reserveCents = reserveRate > 0 && reserveDays > 0 ? Math.round(grossCents * (reserveRate / 100)) : 0
   const reserveAmount = reserveCents / 100
 
-  const settlementEligibleAt = new Date(Date.now() + holdDays * 24 * 60 * 60 * 1000)
-  const rollingReserveReleaseAt = new Date(Date.now() + reserveDays * 24 * 60 * 60 * 1000)
+  const nowSettlement = new Date()
+  const settlementEligibleAt = addBusinessDays(nowSettlement, holdDays)
+  const rollingReserveReleaseAt = addBusinessDays(nowSettlement, reserveDays)
   const initialSettlementStatus: 'on_hold' | 'available' = holdDays > 0 ? 'on_hold' : 'available'
   const initialReserveStatus: 'locked' | 'released' = reserveCents > 0 ? 'locked' : 'released'
 

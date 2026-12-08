@@ -29,6 +29,77 @@ export function isDirectPgxReseller(resellerId?: unknown): boolean {
   return lower === 'admin_root' || lower === 'pgx'
 }
 
+function nthWeekdayOfMonthUtc(year: number, monthZeroIdx: number, weekday: number, nth: number): string {
+  const firstDay = new Date(Date.UTC(year, monthZeroIdx, 1))
+  const offset = (weekday - firstDay.getUTCDay() + 7) % 7
+  const day = 1 + offset + (nth - 1) * 7
+  return new Date(Date.UTC(year, monthZeroIdx, day)).toISOString().slice(0, 10)
+}
+
+function lastWeekdayOfMonthUtc(year: number, monthZeroIdx: number, weekday: number): string {
+  const lastDay = new Date(Date.UTC(year, monthZeroIdx + 1, 0))
+  const offset = (lastDay.getUTCDay() - weekday + 7) % 7
+  const day = lastDay.getUTCDate() - offset
+  return new Date(Date.UTC(year, monthZeroIdx, day)).toISOString().slice(0, 10)
+}
+
+function observedFixedHolidayUtc(year: number, monthZeroIdx: number, day: number): string {
+  const d = new Date(Date.UTC(year, monthZeroIdx, day))
+  const dow = d.getUTCDay()
+  if (dow === 6) d.setUTCDate(d.getUTCDate() - 1) // Saturday -> Friday
+  else if (dow === 0) d.setUTCDate(d.getUTCDate() + 1) // Sunday -> Monday
+  return d.toISOString().slice(0, 10)
+}
+
+const holidayCache = new Map<number, Set<string>>()
+
+export function getUsFederalHolidaysForYear(year: number): Set<string> {
+  const cached = holidayCache.get(year)
+  if (cached) return cached
+
+  const set = new Set<string>([
+    observedFixedHolidayUtc(year, 0, 1), // New Year's Day
+    nthWeekdayOfMonthUtc(year, 0, 1, 3), // MLK Day (3rd Mon Jan)
+    nthWeekdayOfMonthUtc(year, 1, 1, 3), // Presidents' Day (3rd Mon Feb)
+    lastWeekdayOfMonthUtc(year, 4, 1), // Memorial Day (Last Mon May)
+    observedFixedHolidayUtc(year, 5, 19), // Juneteenth
+    observedFixedHolidayUtc(year, 6, 4), // Independence Day
+    nthWeekdayOfMonthUtc(year, 8, 1, 1), // Labor Day (1st Mon Sep)
+    nthWeekdayOfMonthUtc(year, 9, 1, 2), // Columbus Day (2nd Mon Oct)
+    observedFixedHolidayUtc(year, 10, 11), // Veterans Day
+    nthWeekdayOfMonthUtc(year, 10, 4, 4), // Thanksgiving (4th Thu Nov)
+    observedFixedHolidayUtc(year, 11, 25), // Christmas Day
+  ])
+
+  holidayCache.set(year, set)
+  return set
+}
+
+export function isBusinessDayUtc(date: Date): boolean {
+  const dow = date.getUTCDay()
+  if (dow === 0 || dow === 6) return false // Weekend (Sun/Sat)
+  const key = date.toISOString().slice(0, 10)
+  return !getUsFederalHolidaysForYear(date.getUTCFullYear()).has(key)
+}
+
+/**
+ * Adds `businessDays` (Mon-Fri excluding US federal/bank holidays) to `startDate`.
+ */
+export function addBusinessDays(startDate: Date, businessDays: number): Date {
+  const result = new Date(startDate.getTime())
+  const target = Math.max(0, Math.round(businessDays || 0))
+  if (target === 0) return result
+
+  let added = 0
+  while (added < target) {
+    result.setUTCDate(result.getUTCDate() + 1)
+    if (isBusinessDayUtc(result)) {
+      added += 1
+    }
+  }
+  return result
+}
+
 function roundDollars(cents: number): number {
   return Math.round(cents) / 100
 }
@@ -336,7 +407,11 @@ export function buildPaymentDueSchedule(params: {
     const createdFallback = txn.createdAt ? new Date(txn.createdAt) : anchor
 
     if (netSettlement > 0) {
-      const holdDateKey = toUtcDateKey(txn.settlementEligibleAt, createdFallback)
+      const effectiveHoldAt =
+        txn.settlementStatus === 'on_hold' && txn.createdAt && (txn.settlementHoldDays ?? 0) > 0
+          ? addBusinessDays(createdFallback, txn.settlementHoldDays ?? 14)
+          : txn.settlementEligibleAt
+      const holdDateKey = toUtcDateKey(effectiveHoldAt, createdFallback)
       list.push({
         merchantKey,
         merchantRefId,
