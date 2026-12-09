@@ -32,6 +32,7 @@ import {
   notifyStripeBridgeHealthy,
 } from '../services/bridgeAlert.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
+import { classifyFailedTransaction } from '../utils/transactionStatus.js'
 
 export interface BridgeCheckoutParams {
   amount: number
@@ -896,10 +897,12 @@ export async function getCheckoutSessionStatus(req: Request, res: Response, next
     const isCompleted = txn.status === 'succeeded' || (txn.status as string) === 'completed'
     const statusString = isCompleted ? 'completed' : txn.status
     const resolvedRef = txn.paymentRef || (txn.orderId ? `pgx_${String(txn.orderId).replace(/\D/g, '').slice(-4)}` : `pgx_${cleanNum || '0000'}`)
+    const failureInfo = classifyFailedTransaction(txn)
 
     return res.status(200).json({
       success: true,
       status: statusString,
+      ...(failureInfo || {}),
       paymentRef: resolvedRef,
       sessionId: resolvedRef,
       transactionId: txn.transactionId,
@@ -915,6 +918,7 @@ export async function getCheckoutSessionStatus(req: Request, res: Response, next
         grossAmount: txn.grossAmount,
         currency: txn.currency,
         status: statusString,
+        ...(failureInfo || {}),
         merchantRefId: txn.merchantRefId,
         merchantId: String(txn.merchantId),
         createdAt: txn.createdAt,

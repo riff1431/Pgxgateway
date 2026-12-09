@@ -4,6 +4,7 @@ import { Merchant } from '../models/Merchant.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { getNextFormattedId } from '../models/Counter.js'
+import { classifyFailedTransaction } from '../utils/transactionStatus.js'
 
 /**
  * Middleware: Verify Reseller API Key for scoped backend integrations
@@ -232,7 +233,26 @@ export async function getArxoOverview(req: Request, res: Response, next: NextFun
     const transactions = await Transaction.find({ resellerId: 'ARXO' })
       .sort({ createdAt: -1 })
       .limit(50)
-      .select('transactionId merchantRefId grossAmount platformFeeAmount resellerProfitAmount merchantNetAmount currency status createdAt')
+      .select('transactionId paymentRef orderId merchantRefId grossAmount platformFeeAmount resellerProfitAmount merchantNetAmount currency status metadata createdAt')
+      .lean()
+
+    const enrichedRecentTransactions = transactions.map((t) => {
+      const failureInfo = classifyFailedTransaction(t as any)
+      return {
+        transactionId: t.transactionId,
+        paymentRef: t.paymentRef,
+        orderId: t.orderId,
+        merchantRefId: t.merchantRefId,
+        grossAmount: t.grossAmount,
+        platformFeeAmount: t.platformFeeAmount,
+        resellerProfitAmount: t.resellerProfitAmount,
+        merchantNetAmount: t.merchantNetAmount,
+        currency: t.currency,
+        status: t.status,
+        ...(failureInfo || {}),
+        createdAt: t.createdAt,
+      }
+    })
 
     return res.status(200).json({
       success: true,
@@ -258,7 +278,7 @@ export async function getArxoOverview(req: Request, res: Response, next: NextFun
         status: m.applicationStatus,
         createdAt: m.createdAt,
       })),
-      recentTransactions: transactions,
+      recentTransactions: enrichedRecentTransactions,
     })
   } catch (error) {
     next(error)

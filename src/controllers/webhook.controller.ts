@@ -25,6 +25,7 @@ import {
 } from '../services/stripeRotator.service.js'
 import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 import { addBusinessDays, resolveTransactionFeeBreakdown } from '../utils/ledgerMath.js'
+import { classifyFailedTransaction } from '../utils/transactionStatus.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -428,10 +429,12 @@ async function dispatchMerchantWebhook(merchant: any, txn: any, rawOrderId: stri
   const cleanOrderNum = String(rawOrderId || txn.orderId || '').replace(/\D/g, '').slice(-4)
   const resolvedRef = txn.paymentRef || (cleanOrderNum ? `pgx_${cleanOrderNum}` : undefined)
   const isFailed = txn.status === 'failed'
+  const failureInfo = isFailed ? classifyFailedTransaction(txn) : null
 
   const payload = {
     event: isFailed ? 'payment.failed' : 'payment.completed',
     status: isFailed ? 'failed' : 'completed',
+    ...(failureInfo || {}),
     transactionId: txn.transactionId,
     paymentRef: resolvedRef,
     sessionId: resolvedRef,
@@ -445,7 +448,6 @@ async function dispatchMerchantWebhook(merchant: any, txn: any, rawOrderId: stri
       : Number(((txn.platformFeeAmount || 0) + (txn.resellerSpreadAmount || txn.resellerProfitAmount || 0)).toFixed(2)),
     currency: txn.currency,
     paymentMethod: 'card',
-    failureReason: isFailed ? (txn.metadata?.failureReason as string | undefined) : undefined,
     timestamp,
     metadata: {
       source: 'woocommerce',
