@@ -374,3 +374,80 @@ export function syncPrimaryGatewayRuleFromOffer(
     }
   }
 }
+
+export function formatOfferTermsFromGatewayRule(rule: IMerchantGatewayRule): {
+  rate?: string
+  settlement?: string
+  reserve?: string
+} {
+  const out: { rate?: string; settlement?: string; reserve?: string } = {}
+
+  if (typeof rule.feeRate === 'number' && !isNaN(rule.feeRate)) {
+    const pctStr = Number.isInteger(rule.feeRate) ? `${rule.feeRate}.0%` : `${rule.feeRate}%`
+    const fixedCents = typeof rule.fixedFeeCents === 'number' && !isNaN(rule.fixedFeeCents) ? rule.fixedFeeCents : 0
+    out.rate = fixedCents > 0 ? `${pctStr} + $${(fixedCents / 100).toFixed(2)}` : `${pctStr} + $0.00`
+  }
+
+  if (typeof rule.holdDays === 'number' && !isNaN(rule.holdDays)) {
+    const hd = Math.max(0, Math.round(rule.holdDays))
+    if (hd === 0) out.settlement = 'Instant (Same Day)'
+    else if (hd === 1) out.settlement = 'Daily (Next Day)'
+    else if (hd === 7) out.settlement = 'Weekly (7 Days Hold)'
+    else if (hd === 14) out.settlement = 'Weekly (14 Days Hold)'
+    else out.settlement = `Custom (${hd} Days Hold)`
+  }
+
+  if (typeof rule.reserveRate === 'number' && !isNaN(rule.reserveRate)) {
+    const rr = Math.max(0, rule.reserveRate)
+    const rd = typeof rule.reserveDays === 'number' && !isNaN(rule.reserveDays) ? Math.max(0, Math.round(rule.reserveDays)) : 60
+    out.reserve = rr === 0 ? '0% (No Reserve)' : `${rr}% (${rd} Days)`
+  }
+
+  return out
+}
+
+/**
+ * Syncs the merchant's primary enabled gateway rule back into merchant.offer
+ * (rate, settlement schedule, rolling reserve) so admins do not have to re-type values twice.
+ */
+export function syncOfferFromPrimaryGatewayRule(merchant: {
+  assignedBridge?: BridgeProfile
+  gatewayConfigs?: IMerchantGatewayConfigs
+  offer?: {
+    rate?: string
+    volume?: string
+    settlement?: string
+    reserve?: string
+    setupFee?: string
+    monthlyFee?: string
+    isAvailable?: boolean
+    accepted?: boolean
+    acceptedAt?: Date
+    tier?: 1 | 2
+  }
+}): void {
+  if (!merchant.gatewayConfigs) return
+  const enabledBridges = getEnabledBridgesForMerchant(merchant)
+  const primaryBridge = enabledBridges[0]?.id || merchant.assignedBridge || 'marketplace'
+  const rule = getMerchantGatewayRule(merchant, primaryBridge)
+  if (!rule) return
+
+  const formatted = formatOfferTermsFromGatewayRule(rule)
+  if (!merchant.offer) {
+    merchant.offer = {
+      rate: formatted.rate || '9.0% + $0.30',
+      volume: 'Up to $250,000',
+      settlement: formatted.settlement || 'Weekly (14 Days Hold)',
+      reserve: formatted.reserve || '10% (60 Days)',
+      setupFee: '$1,499',
+      monthlyFee: '$499 / month',
+      isAvailable: false,
+      accepted: false,
+    }
+    return
+  }
+
+  if (formatted.rate) merchant.offer.rate = formatted.rate
+  if (formatted.settlement) merchant.offer.settlement = formatted.settlement
+  if (formatted.reserve) merchant.offer.reserve = formatted.reserve
+}

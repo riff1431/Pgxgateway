@@ -35,6 +35,7 @@ import {
   getEnabledBridgesForMerchant,
   parseOfferRateString,
   sanitizeGatewayConfigs,
+  syncOfferFromPrimaryGatewayRule,
   syncPrimaryGatewayRuleFromOffer,
 } from '../utils/gatewayRules.js'
 import { buildRedactedOffer } from '../utils/merchantVisibility.js'
@@ -476,8 +477,16 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           status: 'converted',
           maxTestAmount: 100,
         }
-        // Going Live does NOT imply the setup fee was paid; track it independently.
-        if (typeof merchant.setupFeePaid !== 'boolean' && !priorSetupAcc.isPaid) {
+        const effectiveSetupFee = parseSetupFeeUSD(offer?.setupFee ?? merchant.offer?.setupFee)
+        if (effectiveSetupFee === 0) {
+          merchant.setupFeePaid = true
+          merchant.setupFeeAmount = 0
+          if (isSetupPaymentPendingStatus(merchant.setupStatus)) {
+            merchant.setupStatus = 'paid_setup'
+          }
+          merchant.setupPaidAt = merchant.setupPaidAt || new Date()
+        } else if (typeof merchant.setupFeePaid !== 'boolean' && !priorSetupAcc.isPaid) {
+          // Going Live does NOT imply the setup fee was paid; track it independently.
           merchant.setupFeePaid = false
         }
 
@@ -584,10 +593,12 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           merchant.setupFeeAmount = 0
           if (
             isNowAvailable &&
-            (merchant.offer.accepted || merchant.accountMode === 'live' || merchant.applicationStatus === 'approved') &&
-            isSetupPaymentPendingStatus(merchant.setupStatus)
+            (merchant.offer.accepted || merchant.accountMode === 'live' || merchant.applicationStatus === 'approved')
           ) {
-            merchant.setupStatus = 'paid_setup'
+            merchant.setupFeePaid = true
+            if (isSetupPaymentPendingStatus(merchant.setupStatus)) {
+              merchant.setupStatus = 'paid_setup'
+            }
             merchant.setupPaidAt = merchant.setupPaidAt || new Date()
           }
         }
@@ -637,8 +648,16 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
       } else {
         merchant.assignedBridge = getEnabledBridgesForMerchant(merchant)[0]?.id || 'marketplace'
       }
+      if (!offerWasProvided) {
+        syncOfferFromPrimaryGatewayRule(merchant)
+        merchant.markModified('offer')
+      }
     } else if (isPlatformRoot && assignedBridge && VALID_BRIDGE_PROFILES.includes(assignedBridge)) {
       merchant.assignedBridge = assignedBridge
+      if (!offerWasProvided) {
+        syncOfferFromPrimaryGatewayRule(merchant)
+        merchant.markModified('offer')
+      }
     }
 
     await merchant.save()
@@ -2960,6 +2979,9 @@ export async function updateMerchantBridge(req: AdminRequest, res: Response, nex
       })
     }
 
+    syncOfferFromPrimaryGatewayRule(merchant)
+    merchant.markModified('offer')
+
     await merchant.save()
 
     res.status(200).json({
@@ -2969,6 +2991,7 @@ export async function updateMerchantBridge(req: AdminRequest, res: Response, nex
         merchantId: merchant._id,
         assignedBridge: merchant.assignedBridge,
         gatewayConfigs: merchant.gatewayConfigs,
+        offer: merchant.offer,
       },
     })
   } catch (error) {

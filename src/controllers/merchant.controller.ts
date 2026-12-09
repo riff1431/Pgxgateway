@@ -257,11 +257,14 @@ export async function acceptProcessingOffer(req: AuthRequest, res: Response, nex
 
     const parsedSetupFee = parseSetupFeeUSD(merchant.offer.setupFee)
     let unlockedWaivedSetup = false
-    if (parsedSetupFee === 0 && isSetupPaymentPendingStatus(merchant.setupStatus)) {
+    if (parsedSetupFee === 0) {
+      merchant.setupFeePaid = true
       merchant.setupFeeAmount = 0
       merchant.setupPaidAt = merchant.setupPaidAt || new Date()
-      merchant.setupStatus = 'paid_setup'
-      unlockedWaivedSetup = true
+      if (isSetupPaymentPendingStatus(merchant.setupStatus)) {
+        merchant.setupStatus = 'paid_setup'
+        unlockedWaivedSetup = true
+      }
     }
 
     await merchant.save()
