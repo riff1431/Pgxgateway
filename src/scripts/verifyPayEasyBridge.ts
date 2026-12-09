@@ -7,21 +7,27 @@ import {
 } from '../services/payeasy.service.js'
 
 function run() {
-  // 1. Minimum amount validation ($3.00 USD)
-  const underMin = validatePayEasyEligibility({ amount: 2.99, currency: 'USD', country: 'US', email: 'a@b.com' })
+  // 1. Amount limits validation ($20.00 - $2,000.00 USD)
+  const underMin = validatePayEasyEligibility({ amount: 19.99, currency: 'USD', country: 'US', email: 'a@b.com' })
   assert.equal(underMin.ok, false)
 
-  const exactMin = validatePayEasyEligibility({ amount: 3.0, currency: 'USD', country: 'US', email: 'a@b.com' })
+  const exactMin = validatePayEasyEligibility({ amount: 20.0, currency: 'USD', country: 'US', email: 'a@b.com' })
   assert.equal(exactMin.ok, true)
 
+  const exactMax = validatePayEasyEligibility({ amount: 2000.0, currency: 'USD', country: 'US', email: 'a@b.com' })
+  assert.equal(exactMax.ok, true)
+
+  const overMax = validatePayEasyEligibility({ amount: 2000.01, currency: 'USD', country: 'US', email: 'a@b.com' })
+  assert.equal(overMax.ok, false)
+
   // 2. Currency & country limits
-  const badCurr = validatePayEasyEligibility({ amount: 10, currency: 'EUR', country: 'US', email: 'a@b.com' })
+  const badCurr = validatePayEasyEligibility({ amount: 25, currency: 'EUR', country: 'US', email: 'a@b.com' })
   assert.equal(badCurr.ok, false)
 
-  const badCountry = validatePayEasyEligibility({ amount: 10, currency: 'USD', country: 'CA', email: 'a@b.com' })
+  const badCountry = validatePayEasyEligibility({ amount: 25, currency: 'USD', country: 'CA', email: 'a@b.com' })
   assert.equal(badCountry.ok, false)
 
-  const omittedCountry = validatePayEasyEligibility({ amount: 10, currency: 'USD', email: 'Buyer@Example.com' })
+  const omittedCountry = validatePayEasyEligibility({ amount: 25, currency: 'USD', email: 'Buyer@Example.com' })
   assert.equal(omittedCountry.ok, true)
   if (omittedCountry.ok) {
     assert.equal(omittedCountry.country, 'US')
@@ -29,9 +35,9 @@ function run() {
   }
 
   // 3. Email requirement toggle
-  const noEmailStrict = validatePayEasyEligibility({ amount: 10, currency: 'USD', requireEmail: true })
+  const noEmailStrict = validatePayEasyEligibility({ amount: 25, currency: 'USD', requireEmail: true })
   assert.equal(noEmailStrict.ok, false)
-  const noEmailDeferred = validatePayEasyEligibility({ amount: 10, currency: 'USD', requireEmail: false })
+  const noEmailDeferred = validatePayEasyEligibility({ amount: 25, currency: 'USD', requireEmail: false })
   assert.equal(noEmailDeferred.ok, true)
 
   // 4. UTC date parser

@@ -55,7 +55,7 @@ const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; descr
   },
   payeasy: {
     label: 'Cash App',
-    description: 'Pay via Cash App QR Code or App (US · USD $3.00+)',
+    description: 'Pay via Cash App QR Code or App (US · USD $20–$2,000)',
   },
 }
 

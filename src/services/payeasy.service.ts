@@ -3,7 +3,8 @@ import { SystemConfig, type IPayEasyConfig } from '../models/SystemConfig.js'
 
 export const PAYEASY_API_BASE = 'https://payeasy.pro'
 export const PAYEASY_DEFAULT_WEBHOOK_URL = 'https://api.pgxgateway.com/api/v1/webhooks/payeasy'
-export const PAYEASY_MIN_AMOUNT_USD = 3.0
+export const PAYEASY_MIN_AMOUNT_USD = 20.0
+export const PAYEASY_MAX_AMOUNT_USD = 2000.0
 
 export type PayEasyPollStatus = 'pending' | 'paid' | 'partially_paid' | 'failed' | 'expired'
 
@@ -57,7 +58,7 @@ export async function getPayEasyDbConfig(): Promise<{
 }
 
 /**
- * Validates PayEasy cashapp_m limits (US only, USD only, >= $3.00, valid payer email).
+ * Validates PayEasy cashapp_m limits (US only, USD only, $20.00–$2,000.00, valid payer email).
  */
 export function validatePayEasyEligibility(params: {
   amount: number
@@ -72,6 +73,14 @@ export function validatePayEasyEligibility(params: {
       ok: false,
       code: 'PAYEASY_MIN_AMOUNT',
       message: `Cash App payments require a minimum amount of $${PAYEASY_MIN_AMOUNT_USD.toFixed(2)} USD.`,
+    }
+  }
+
+  if (amount > PAYEASY_MAX_AMOUNT_USD) {
+    return {
+      ok: false,
+      code: 'PAYEASY_MAX_AMOUNT',
+      message: `Cash App payments cannot exceed $${PAYEASY_MAX_AMOUNT_USD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD per transaction.`,
     }
   }
 
