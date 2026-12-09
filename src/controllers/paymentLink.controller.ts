@@ -231,6 +231,8 @@ export async function initiatePaymentLinkCheckout(req: Request, res: Response, n
       return res.status(404).json({ success: false, message: 'Merchant account for this link was not found.' })
     }
 
+    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim()
+    const clientIp = forwardedFor || req.ip || req.socket?.remoteAddress || ''
     const clientOrigin = req.headers.origin || 'https://pgxgateway.com'
     const successUrl = `${clientOrigin}/pay/${encodeURIComponent(link.slug)}?status=success&session_id={CHECKOUT_SESSION_ID}`
     const cancelUrl = `${clientOrigin}/pay/${encodeURIComponent(link.slug)}?status=cancelled`
@@ -241,6 +243,8 @@ export async function initiatePaymentLinkCheckout(req: Request, res: Response, n
       currency: link.currency,
       orderId,
       customerEmail: customerEmail ? String(customerEmail).trim() : undefined,
+      ipAddress: clientIp || undefined,
+      frontendOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       productName: link.title,
       successUrl,
       cancelUrl,

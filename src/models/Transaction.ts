@@ -96,7 +96,7 @@ const TransactionSchema = new Schema<ITransaction>(
     },
     bridgeProfile: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator'],
+      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator', 'payeasy'],
       default: 'marketplace',
       index: true,
     },

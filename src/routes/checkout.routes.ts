@@ -7,6 +7,10 @@ import {
   resolveWalletBridgeSessionRail,
   getUltimateCheckoutSession,
   resolveUltimateCheckoutRail,
+  getCashAppCheckoutSession,
+  initiateCashAppWithEmail,
+  pollCashAppSessionStatus,
+  retryCashAppAttempt,
 } from '../controllers/checkout.controller.js'
 
 const router = Router()
@@ -19,5 +23,9 @@ router.get('/wallet-session/:sessionId', getWalletBridgeSession)
 router.get('/wallet-session/:sessionId/resolve', resolveWalletBridgeSessionRail)
 router.get('/ultimate/:sessionId', getUltimateCheckoutSession)
 router.get('/ultimate/:sessionId/resolve', resolveUltimateCheckoutRail)
+router.get('/cashapp/:sessionId', getCashAppCheckoutSession)
+router.post('/cashapp/:sessionId/initiate', initiateCashAppWithEmail)
+router.get('/cashapp/:sessionId/status', pollCashAppSessionStatus)
+router.post('/cashapp/:sessionId/retry', retryCashAppAttempt)
 
 export default router

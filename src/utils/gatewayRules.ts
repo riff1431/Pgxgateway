@@ -2,7 +2,7 @@ import type { IMerchant, IMerchantGatewayConfigs, IMerchantGatewayRule } from '.
 import type { IResellerConfig } from '../models/ResellerConfig.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 
-export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator'
+export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'payeasy'
 
 export interface PublicGatewayOption {
   id: BridgeProfile
@@ -52,6 +52,10 @@ const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; descr
   rotator: {
     label: 'Credit / Debit Card',
     description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
+  },
+  payeasy: {
+    label: 'Cash App',
+    description: 'Pay via Cash App QR Code or App (US · USD $3.00+)',
   },
 }
 

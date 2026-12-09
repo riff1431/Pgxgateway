@@ -13,6 +13,7 @@ import {
   testWalletBridgeConnection,
   testStripeRotatorPool,
   testStripeBridgeAlertEmail,
+  testPayEasyConnection,
   submitCryptoPayment,
   verifyCryptoPayment,
 } from '../controllers/setup.controller.js'
@@ -38,6 +39,7 @@ router.post('/admin/test-stripe', adminProtect, superAdminOnly, testStripeConnec
 router.get('/admin/wallet-bridge/:provider/providers', adminProtect, superAdminOnly, testWalletBridgeConnection)
 router.get('/admin/stripe-rotator/health', adminProtect, superAdminOnly, testStripeRotatorPool)
 router.post('/admin/stripe-rotator/test-alert', adminProtect, superAdminOnly, testStripeBridgeAlertEmail)
+router.post('/admin/payeasy/test', adminProtect, superAdminOnly, testPayEasyConnection)
 router.get('/admin/desk', adminProtect, superAdminOnly, getAdminIntegrations)
 router.patch('/admin/desk/:merchantId', adminProtect, superAdminOnly, updateAdminIntegrationStatus)
 router.post('/admin/verify-crypto/:merchantId', adminProtect, superAdminOnly, verifyCryptoPayment)

@@ -12,6 +12,11 @@ import { Notification } from '../models/Notification.js'
 import { constructWebhookEvent } from '../services/stripe.service.js'
 import { emitToAdmins, emitToMerchant, emitToReseller, WS_EVENTS } from '../services/socket.service.js'
 import { getOnePayDbConfig, getOnePayPayment, verifyOnePayWebhookSignature } from '../services/onepay.service.js'
+import {
+  getPayEasyDbConfig,
+  getPayEasyPaymentStatus,
+  verifyPayEasyWebhookSignature,
+} from '../services/payeasy.service.js'
 import { getNowPaymentsDbConfig, verifyNowPaymentsIpnSignature } from '../services/nowpayments.service.js'
 import {
   isWalletBridgeProviderId,
@@ -685,7 +690,7 @@ interface SettleGatewayTransactionParams {
   metadata?: Record<string, unknown>
 }
 
-async function settleGatewayTransaction(
+export async function settleGatewayTransaction(
   params: SettleGatewayTransactionParams
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const {
@@ -1290,6 +1295,158 @@ export async function handleOnePayWebhook(req: Request, res: Response): Promise<
   } catch (err: any) {
     console.error('[1pay Webhook] Unhandled processing error:', err)
     res.status(500).json({ error: 'Internal webhook handler error' })
+  }
+}
+
+/**
+ * Webhook endpoint for PayEasy Cash App (Bridge #9).
+ * Verifies X-Payeasy-Signature (hex HMAC-SHA256 over raw body) when configured
+ * and cross-checks status server-to-server via PayEasy GET /status/{id} before settling.
+ */
+export async function handlePayEasyWebhook(req: Request, res: Response): Promise<void> {
+  try {
+    const { payeasy } = await getPayEasyDbConfig()
+    const rawBodyBuf = req.rawBody
+      ? req.rawBody
+      : Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}), 'utf8')
+
+    const signatureHeader = req.headers['x-payeasy-signature'] as string | undefined
+    const hasConfiguredSecret = Boolean(payeasy?.webhookSecret?.trim())
+
+    if (hasConfiguredSecret) {
+      const check = verifyPayEasyWebhookSignature(rawBodyBuf, signatureHeader, payeasy?.webhookSecret)
+      if (!check.valid) {
+        console.warn(`[PayEasy Webhook] Signature rejected: ${check.reason}`)
+        res.status(401).json({ error: check.reason || 'Invalid X-Payeasy-Signature' })
+        return
+      }
+    }
+
+    const payload = JSON.parse(rawBodyBuf.toString('utf8') || '{}') as Record<string, any>
+    const payeasyId = String(payload?.id ?? '').trim()
+    const payeasyOrderId = String(payload?.orderId || '').trim()
+    const status = String(payload?.status || '').trim().toUpperCase()
+    const reason = String(payload?.reason || '').trim().toLowerCase()
+    const message = String(payload?.message || '').trim()
+    const paidAmount = typeof payload?.amount === 'number' ? payload.amount : Number(payload?.amount)
+
+    if (!payeasyId && !payeasyOrderId) {
+      res.status(200).json({ received: true, ignored: true, reason: 'Missing payment identifier' })
+      return
+    }
+
+    const orQueries: Record<string, unknown>[] = []
+    if (payeasyId) {
+      orQueries.push({ stripeSessionId: payeasyId }, { 'metadata.payeasyPaymentId': payeasyId })
+    }
+    if (payeasyOrderId) {
+      orQueries.push({ 'metadata.payeasyOrderId': payeasyOrderId }, { paymentRef: payeasyOrderId })
+    }
+
+    const existingTxn = await Transaction.findOne({ $or: orQueries }).sort({ createdAt: -1 })
+    if (!existingTxn) {
+      console.warn(`[PayEasy Webhook] No matching PGX transaction found for id=${payeasyId} orderId=${payeasyOrderId}`)
+      res.status(200).json({ received: true, ignored: true, reason: 'Transaction not found' })
+      return
+    }
+
+    const payeasyMeta = {
+      processor: 'payeasy',
+      payeasyPaymentId: payeasyId || String(existingTxn.metadata?.payeasyPaymentId || ''),
+      payeasyOrderId: payeasyOrderId || String(existingTxn.metadata?.payeasyOrderId || ''),
+      payeasyWebhookStatus: status,
+      payeasyMessage: message,
+    }
+
+    if (status === 'CAPTURED') {
+      // Defense-in-depth: confirm authoritative payment state directly with PayEasy status endpoint
+      const liveCheck = await getPayEasyPaymentStatus(payeasyId || existingTxn.stripeSessionId || '')
+      if (!liveCheck.found || liveCheck.status !== 'paid') {
+        console.warn(
+          `[PayEasy Webhook] CAPTURED received for ${payeasyId}, but status endpoint returned ${liveCheck.status} (found=${liveCheck.found}).`
+        )
+        res.status(409).json({
+          received: false,
+          error: `Authoritative status verification did not confirm paid (${liveCheck.status})`,
+        })
+        return
+      }
+
+      const settledGross = Number.isFinite(paidAmount) && paidAmount > 0 ? paidAmount : existingTxn.grossAmount
+      const outcome = await settleGatewayTransaction({
+        stripeSessionId: existingTxn.stripeSessionId || payeasyId,
+        stripeEventId: payeasyId ? `payeasy_captured_${payeasyId}` : undefined,
+        merchantRefId: existingTxn.merchantRefId,
+        resellerId: String(existingTxn.resellerId || 'admin_root'),
+        orderId: existingTxn.orderId || '',
+        grossAmount: settledGross,
+        currency: String(payload?.currency || existingTxn.currency || 'USD').toUpperCase(),
+        customerEmail: existingTxn.customerEmail,
+        detectedBridge: 'payeasy',
+        metadata: {
+          ...payeasyMeta,
+          settledProcessor: 'payeasy',
+          settledProcessorLabel: 'PayEasy Cash App #9',
+        },
+      })
+      res.status(outcome.status).json(outcome.body)
+      return
+    }
+
+    if (status === 'PARTIALLY_PAID') {
+      existingTxn.metadata = {
+        ...(existingTxn.metadata || {}),
+        ...payeasyMeta,
+        partiallyPaid: true,
+        partiallyPaidAmount: Number.isFinite(paidAmount) ? paidAmount : 0,
+        partiallyPaidAt: new Date().toISOString(),
+        failureCategory: 'incomplete',
+        failureReason: `Buyer sent partial Cash App amount ($${Number.isFinite(paidAmount) ? paidAmount.toFixed(2) : '0.00'} vs $${existingTxn.grossAmount.toFixed(2)})`,
+      }
+      await existingTxn.save()
+
+      emitToAdmins('transaction_alert', {
+        type: 'payeasy_partial_payment',
+        transactionId: existingTxn.transactionId,
+        merchantRefId: existingTxn.merchantRefId,
+        expectedAmount: existingTxn.grossAmount,
+        paidAmount: Number.isFinite(paidAmount) ? paidAmount : 0,
+      })
+
+      res.status(200).json({ received: true, status: 'partially_paid', manualReviewRequired: true })
+      return
+    }
+
+    if (status === 'REJECTED') {
+      const isExpired = reason === 'expired'
+      const result = await markTransactionFailed({
+        stripeSessionId: existingTxn.stripeSessionId || payeasyId,
+        stripeEventId: payeasyId ? `payeasy_rejected_${payeasyId}` : undefined,
+        merchantRefId: existingTxn.merchantRefId,
+        resellerId: String(existingTxn.resellerId || 'admin_root'),
+        orderId: existingTxn.orderId,
+        grossAmount: existingTxn.grossAmount,
+        currency: existingTxn.currency,
+        customerEmail: existingTxn.customerEmail,
+        bridgeProfile: 'payeasy',
+        settledProcessorId: 'payeasy',
+        settledProcessorLabel: 'PayEasy Cash App #9',
+        failureReason: isExpired
+          ? 'PayEasy Cash App payment link expired'
+          : message || 'PayEasy Cash App payment failed or cancelled',
+        declineCode: isExpired ? 'payment.expired' : 'payment.failed',
+        metadata: payeasyMeta,
+      })
+      res.status(200).json({ received: true, ...result })
+      return
+    }
+
+    res.status(200).json({ received: true, status: status || 'acknowledged' })
+  } catch (err: any) {
+    console.error('[PayEasy Webhook] Unhandled processing error:', err)
+    res.status(500).json({ error: 'Internal PayEasy webhook handler error' })
   }
 }
 
@@ -2052,6 +2209,89 @@ export async function reconcilePendingTransactions(
         }
       } catch (err: any) {
         console.warn(`[Reconcile Pending] Failed to check 1pay payment ${txn.stripeSessionId}: ${err.message}`)
+      }
+      continue
+    }
+
+    if (txn.bridgeProfile === 'payeasy') {
+      try {
+        const payeasyId = String(txn.metadata?.payeasyPaymentId || txn.stripeSessionId || '').trim()
+        const ageMs = Date.now() - new Date(txn.createdAt).getTime()
+
+        if (txn.metadata?.needsEmail || !payeasyId || payeasyId.startsWith('pgx_')) {
+          if (ageMs > maxSessionAgeMs) {
+            const result = await markTransactionFailed({
+              stripeSessionId: txn.stripeSessionId,
+              merchantRefId: txn.merchantRefId,
+              resellerId: String(txn.resellerId || 'admin_root'),
+              orderId: txn.orderId,
+              grossAmount: txn.grossAmount,
+              currency: txn.currency,
+              bridgeProfile: 'payeasy',
+              settledProcessorId: 'payeasy',
+              settledProcessorLabel: 'PayEasy Cash App #9',
+              failureReason: 'Cash App checkout session abandoned before QR creation',
+              declineCode: 'payment.expired',
+            })
+            if (result.updated) markedFailed++
+          }
+          continue
+        }
+
+        const check = await getPayEasyPaymentStatus(payeasyId)
+        if (check.found && check.status === 'paid') {
+          await settleGatewayTransaction({
+            stripeSessionId: txn.stripeSessionId || payeasyId,
+            stripeEventId: `payeasy_rec_${payeasyId}`,
+            merchantRefId: txn.merchantRefId,
+            resellerId: String(txn.resellerId || 'admin_root'),
+            orderId: txn.orderId || '',
+            grossAmount: txn.grossAmount,
+            currency: txn.currency || 'USD',
+            customerEmail: txn.customerEmail,
+            detectedBridge: 'payeasy',
+            metadata: {
+              processor: 'payeasy',
+              reconciled: true,
+              payeasyPaymentId: payeasyId,
+              settledProcessor: 'payeasy',
+              settledProcessorLabel: 'PayEasy Cash App #9',
+            },
+          })
+          continue
+        }
+
+        if (check.status === 'partially_paid') {
+          txn.metadata = {
+            ...(txn.metadata || {}),
+            processor: 'payeasy',
+            partiallyPaid: true,
+            reconciled: true,
+          }
+          await txn.save()
+          continue
+        }
+
+        const isExpired = check.status === 'expired' || (check.status === 'pending' && ageMs > maxSessionAgeMs)
+        const isFailed = check.status === 'failed'
+        if (isExpired || isFailed) {
+          const result = await markTransactionFailed({
+            stripeSessionId: txn.stripeSessionId || payeasyId,
+            merchantRefId: txn.merchantRefId,
+            resellerId: String(txn.resellerId || 'admin_root'),
+            orderId: txn.orderId,
+            grossAmount: txn.grossAmount,
+            currency: txn.currency,
+            bridgeProfile: 'payeasy',
+            settledProcessorId: 'payeasy',
+            settledProcessorLabel: 'PayEasy Cash App #9',
+            failureReason: isExpired ? 'PayEasy Cash App checkout expired without payment' : 'PayEasy Cash App payment failed',
+            declineCode: isExpired ? 'payment.expired' : 'payment.failed',
+          })
+          if (result.updated) markedFailed++
+        }
+      } catch (err: any) {
+        console.warn(`[Reconcile Pending] Failed to check PayEasy payment ${txn.stripeSessionId}: ${err.message}`)
       }
       continue
     }

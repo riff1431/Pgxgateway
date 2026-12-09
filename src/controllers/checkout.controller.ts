@@ -9,6 +9,15 @@ import { Lead } from '../models/Lead.js'
 import { SystemConfig, VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
+  createPayEasyCashAppPayment,
+  getPayEasyDbConfig,
+  getPayEasyPaymentStatus,
+  parsePayEasyUtcDate,
+  PayEasyProcessorError,
+  validatePayEasyEligibility,
+} from '../services/payeasy.service.js'
+import { markTransactionFailed, settleGatewayTransaction } from './webhook.controller.js'
+import {
   buildWalletBridgeRedirectUrl,
   checkWalletBridgeLiveHealth,
   createWalletBridgePayment,
@@ -41,6 +50,12 @@ export interface BridgeCheckoutParams {
   customerEmail?: string
   customerName?: string
   customerPhone?: string
+  country?: string
+  address1?: string
+  city?: string
+  zip?: string
+  ipAddress?: string
+  frontendOrigin?: string
   marketingConsent?: boolean
   consentTextVersion?: string
   leadSource?: string
@@ -339,6 +354,152 @@ export async function executeBridgeCheckoutForMerchant(
         },
       }
     }
+  } else if (assignedBridgeKey === 'payeasy') {
+    const eligibility = validatePayEasyEligibility({
+      amount: numericAmount,
+      currency,
+      country: params.country,
+      email: params.customerEmail,
+      requireEmail: false,
+    })
+    if (!eligibility.ok) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          success: false,
+          code: eligibility.code,
+          message: eligibility.message,
+        },
+      }
+    }
+
+    const { payeasy } = await getPayEasyDbConfig()
+    if (!payeasy || !payeasy.enabled) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          success: false,
+          code: 'PAYEASY_DISABLED',
+          message: 'PayEasy Cash App (Bridge #9) is currently disabled in Platform Settings.',
+        },
+      }
+    }
+    if (!payeasy.siteId?.trim() || !payeasy.apiToken?.trim()) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          success: false,
+          code: 'PAYEASY_NOT_CONFIGURED',
+          message: 'PayEasy Cash App credentials are not configured in Platform Settings.',
+        },
+      }
+    }
+
+    const sysFrontendCfg = await SystemConfig.findOne().select('onePay.customCheckoutFrontendBase').lean()
+    const resellerDoc =
+      resellerId && resellerId !== 'admin_root' && resellerId !== 'super_admin_root'
+        ? await ResellerConfig.findOne({ resellerId }).select('domains').lean()
+        : null
+    const whiteLabelDomain = Array.isArray(resellerDoc?.domains) && resellerDoc.domains[0]
+      ? `https://${resellerDoc.domains[0].replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`
+      : ''
+    const fallbackFrontend =
+      whiteLabelDomain ||
+      (sysFrontendCfg?.onePay?.customCheckoutFrontendBase || 'https://pgxgateway.com').replace(/\/+$/, '')
+
+    let resolvedFrontendOrigin = fallbackFrontend
+    if (params.frontendOrigin) {
+      try {
+        const parsedOrigin = new URL(params.frontendOrigin)
+        const host = parsedOrigin.hostname.toLowerCase()
+        const isLocal = host === 'localhost' || host === '127.0.0.1'
+        const isPgx = host === 'pgxgateway.com' || host.endsWith('.pgxgateway.com')
+        const isResellerHost =
+          Array.isArray(resellerDoc?.domains) &&
+          resellerDoc.domains.some((d) => d.toLowerCase().replace(/^www\./, '') === host.replace(/^www\./, ''))
+        if (isLocal || isPgx || isResellerHost) {
+          resolvedFrontendOrigin = parsedOrigin.origin
+        }
+      } catch {
+        // Use fallback frontend origin
+      }
+    }
+
+    const payeasyOrderId = `${paymentRef}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+    const cleanEmail = String(params.customerEmail || '').trim().toLowerCase()
+
+    if (cleanEmail && cleanEmail.includes('@')) {
+      try {
+        console.log(
+          `[Checkout] Routing Cash App payment through PayEasy (Bridge #9) for merchant ${merchant.refId}`
+        )
+        const peRes = await createPayEasyCashAppPayment({
+          amount: numericAmount,
+          currency,
+          country: params.country,
+          orderId: payeasyOrderId,
+          email: cleanEmail,
+          customerName: params.customerName,
+          phone: params.customerPhone,
+          address1: params.address1,
+          city: params.city,
+          zip: params.zip,
+          ipaddress: params.ipAddress,
+        })
+        rawSessionId = peRes.id
+        extraTxnMeta = {
+          processor: 'payeasy',
+          needsEmail: false,
+          payeasyPaymentId: peRes.id,
+          payeasyOrderId,
+          cashappUrl: peRes.cashappUrl,
+          qrUrl: peRes.qrUrl,
+          expiresAt: peRes.expiresAt,
+          payeasyExpiresAtIso: parsePayEasyUtcDate(peRes.expiresAt),
+          payeasyCreatedAt: peRes.createdAtIso,
+          successUrl: params.successUrl,
+          cancelUrl: params.cancelUrl,
+          clientIp: params.ipAddress,
+          country: 'US',
+          address1: params.address1,
+          city: params.city,
+          zip: params.zip,
+        }
+      } catch (peErr: any) {
+        const status = peErr instanceof PayEasyProcessorError ? peErr.statusCode : 502
+        const code = peErr instanceof PayEasyProcessorError ? peErr.code : 'PAYEASY_ERROR'
+        console.warn(`[Checkout] PayEasy initiation failed: ${peErr?.message}`)
+        return {
+          ok: false,
+          status,
+          body: {
+            success: false,
+            code,
+            message: peErr?.message || 'Cash App payment method is temporarily unavailable.',
+          },
+        }
+      }
+    } else {
+      // Deferred email capture on hosted /checkout/cashapp/:sessionId page
+      rawSessionId = payeasyOrderId
+      extraTxnMeta = {
+        processor: 'payeasy',
+        needsEmail: true,
+        payeasyOrderId,
+        successUrl: params.successUrl,
+        cancelUrl: params.cancelUrl,
+        clientIp: params.ipAddress,
+        country: 'US',
+        address1: params.address1,
+        city: params.city,
+        zip: params.zip,
+      }
+    }
+
+    checkoutUrl = `${resolvedFrontendOrigin.replace(/\/+$/, '')}/checkout/cashapp/${encodeURIComponent(paymentRef)}`
   } else if (assignedBridgeKey === 'rotator') {
     const { enabled: rotatorEnabled, targets } = await getOrderedRotatorTargetsForCheckout()
     if (!rotatorEnabled) {
@@ -766,6 +927,10 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       customerEmail,
       customerName,
       customerPhone,
+      country,
+      address1,
+      city,
+      zip,
       marketingConsent,
       consentTextVersion,
       productName,
@@ -775,6 +940,9 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       mode: requestedMode,
       bridge: requestedBridge,
     } = req.body
+
+    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim()
+    const clientIp = forwardedFor || req.ip || req.socket?.remoteAddress || ''
 
     if (!refId || !amount) {
       return res.status(400).json({
@@ -833,6 +1001,12 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       customerEmail,
       customerName,
       customerPhone,
+      country: typeof country === 'string' ? country : undefined,
+      address1: typeof address1 === 'string' ? address1 : undefined,
+      city: typeof city === 'string' ? city : undefined,
+      zip: typeof zip === 'string' ? zip : undefined,
+      ipAddress: clientIp || undefined,
+      frontendOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       marketingConsent: marketingConsent === true,
       consentTextVersion: typeof consentTextVersion === 'string' ? consentTextVersion : undefined,
       productName,
@@ -1145,5 +1319,334 @@ export async function resolveUltimateCheckoutRail(req: Request, res: Response, n
     }
   } catch (error) {
     next(error)
+  }
+}
+
+async function findCashAppTransaction(sessionId: string) {
+  const cleanId = String(sessionId || '').trim()
+  if (!cleanId) return null
+  return Transaction.findOne({
+    bridgeProfile: 'payeasy',
+    $or: [
+      { paymentRef: cleanId },
+      { stripeSessionId: cleanId },
+      { transactionId: cleanId },
+      { 'metadata.payeasyOrderId': cleanId },
+      { 'metadata.payeasyPaymentId': cleanId },
+    ],
+  }).sort({ createdAt: -1 })
+}
+
+function buildCashAppSessionPayload(txn: InstanceType<typeof Transaction>, merchantName: string) {
+  const meta = (txn.metadata || {}) as Record<string, any>
+  const isCompleted = txn.status === 'succeeded' || (txn.status as string) === 'completed'
+  const failureInfo = classifyFailedTransaction(txn)
+  const createdIso = String(meta.payeasyCreatedAt || txn.createdAt?.toISOString() || new Date().toISOString())
+  const expiresAtIso = String(meta.payeasyExpiresAtIso || parsePayEasyUtcDate(meta.expiresAt) || '')
+
+  // 15-minute UI timer anchored to PayEasy payment creation time (capped by expiresAt)
+  const createdMs = new Date(createdIso).getTime()
+  const fifteenMinMs = Number.isNaN(createdMs) ? Date.now() + 15 * 60 * 1000 : createdMs + 15 * 60 * 1000
+  const hardExpiryMs = expiresAtIso ? new Date(expiresAtIso).getTime() : Number.POSITIVE_INFINITY
+  const countdownEndsAtMs = Number.isFinite(hardExpiryMs) ? Math.min(fifteenMinMs, hardExpiryMs) : fifteenMinMs
+
+  return {
+    paymentRef: txn.paymentRef || txn.transactionId,
+    transactionId: txn.transactionId,
+    orderId: txn.orderId || meta.payeasyOrderId || txn.paymentRef,
+    amount: txn.grossAmount,
+    currency: txn.currency || 'USD',
+    status: isCompleted ? 'completed' : meta.partiallyPaid ? 'partially_paid' : txn.status,
+    needsEmail: Boolean(meta.needsEmail),
+    partiallyPaid: Boolean(meta.partiallyPaid),
+    partiallyPaidAmount: typeof meta.partiallyPaidAmount === 'number' ? meta.partiallyPaidAmount : undefined,
+    ...(failureInfo || {}),
+    qrUrl: String(meta.qrUrl || ''),
+    cashappUrl: String(meta.cashappUrl || ''),
+    createdAt: createdIso,
+    expiresAt: expiresAtIso || String(meta.expiresAt || ''),
+    countdownEndsAt: new Date(countdownEndsAtMs).toISOString(),
+    merchantRefId: txn.merchantRefId,
+    merchantName,
+    customerEmail: txn.customerEmail || '',
+    successUrl: String(meta.successUrl || ''),
+    cancelUrl: String(meta.cancelUrl || ''),
+  }
+}
+
+export async function getCashAppCheckoutSession(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    if (!sessionId) {
+      return res.status(400).json({ success: false, message: 'Session ID is required.' })
+    }
+
+    const txn = await findCashAppTransaction(sessionId)
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Cash App checkout session not found.' })
+    }
+
+    const merchant = await Merchant.findById(txn.merchantId).select('legalName fullName').lean()
+    const merchantName = merchant?.legalName || merchant?.fullName || txn.merchantRefId
+
+    return res.status(200).json({
+      success: true,
+      session: buildCashAppSessionPayload(txn, merchantName),
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function initiateCashAppWithEmail(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    const rawEmail = String(req.body?.email || '').trim().toLowerCase()
+    const rawName = String(req.body?.name || '').trim()
+    const rawPhone = String(req.body?.phone || '').trim()
+
+    if (!rawEmail || !rawEmail.includes('@')) {
+      return res.status(400).json({ success: false, message: 'Please provide a valid email address.' })
+    }
+
+    const txn = await findCashAppTransaction(sessionId)
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Cash App checkout session not found.' })
+    }
+
+    if (txn.status === 'succeeded') {
+      return res.status(409).json({ success: false, message: 'This Cash App payment has already been completed.' })
+    }
+
+    const meta = (txn.metadata || {}) as Record<string, any>
+    const merchant = await Merchant.findById(txn.merchantId).select('legalName fullName resellerId refId').lean()
+    const merchantName = merchant?.legalName || merchant?.fullName || txn.merchantRefId
+
+    if (!meta.needsEmail && meta.qrUrl && txn.status === 'pending') {
+      return res.status(200).json({
+        success: true,
+        session: buildCashAppSessionPayload(txn, merchantName),
+      })
+    }
+
+    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim()
+    const clientIp = forwardedFor || String(meta.clientIp || '') || req.ip || ''
+    const attemptOrderId = String(
+      meta.payeasyOrderId || `${txn.paymentRef || txn.transactionId}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+    )
+
+    const peRes = await createPayEasyCashAppPayment({
+      amount: txn.grossAmount,
+      currency: txn.currency || 'USD',
+      country: 'US',
+      orderId: attemptOrderId,
+      email: rawEmail,
+      customerName: rawName || txn.customerName,
+      phone: rawPhone || txn.customerPhone,
+      address1: meta.address1,
+      city: meta.city,
+      zip: meta.zip,
+      ipaddress: clientIp || undefined,
+    })
+
+    txn.customerEmail = rawEmail
+    if (rawName) txn.customerName = rawName
+    if (rawPhone) txn.customerPhone = rawPhone
+    txn.stripeSessionId = peRes.id
+    txn.metadata = {
+      ...meta,
+      needsEmail: false,
+      payeasyPaymentId: peRes.id,
+      payeasyOrderId: attemptOrderId,
+      cashappUrl: peRes.cashappUrl,
+      qrUrl: peRes.qrUrl,
+      expiresAt: peRes.expiresAt,
+      payeasyExpiresAtIso: parsePayEasyUtcDate(peRes.expiresAt),
+      payeasyCreatedAt: peRes.createdAtIso,
+    }
+    txn.markModified('metadata')
+    await txn.save()
+
+    await Lead.findOneAndUpdate(
+      { merchantId: txn.merchantId, email: rawEmail },
+      {
+        $set: {
+          merchantRefId: txn.merchantRefId,
+          resellerId: String(txn.resellerId || 'admin_root'),
+          source: 'checkout',
+          lastTransactionAt: new Date(),
+          ...(rawName ? { name: rawName } : {}),
+          ...(rawPhone ? { phone: rawPhone } : {}),
+        },
+        $addToSet: { transactionIds: txn.transactionId },
+      },
+      { upsert: true, new: true }
+    ).catch(() => {})
+
+    return res.status(200).json({
+      success: true,
+      session: buildCashAppSessionPayload(txn, merchantName),
+    })
+  } catch (err: any) {
+    if (err instanceof PayEasyProcessorError) {
+      return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message })
+    }
+    next(err)
+  }
+}
+
+export async function pollCashAppSessionStatus(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    let txn = await findCashAppTransaction(sessionId)
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Cash App checkout session not found.' })
+    }
+
+    const meta = (txn.metadata || {}) as Record<string, any>
+    const payeasyId = String(meta.payeasyPaymentId || '').trim()
+
+    if (txn.status === 'pending' && !meta.needsEmail && payeasyId) {
+      try {
+        const poll = await getPayEasyPaymentStatus(payeasyId)
+        if (poll.found) {
+          if (poll.status === 'paid') {
+            await settleGatewayTransaction({
+              stripeSessionId: txn.stripeSessionId || payeasyId,
+              stripeEventId: `payeasy_poll_${payeasyId}`,
+              merchantRefId: txn.merchantRefId,
+              resellerId: String(txn.resellerId || 'admin_root'),
+              orderId: txn.orderId || '',
+              grossAmount: txn.grossAmount,
+              currency: txn.currency || 'USD',
+              customerEmail: txn.customerEmail,
+              detectedBridge: 'payeasy',
+              metadata: {
+                processor: 'payeasy',
+                payeasyPaymentId: payeasyId,
+                settledProcessor: 'payeasy',
+                settledProcessorLabel: 'PayEasy Cash App #9',
+              },
+            })
+            txn = (await findCashAppTransaction(sessionId)) || txn
+          } else if (poll.status === 'partially_paid') {
+            txn.metadata = {
+              ...meta,
+              partiallyPaid: true,
+              partiallyPaidAt: new Date().toISOString(),
+            }
+            txn.markModified('metadata')
+            await txn.save()
+          } else if (poll.status === 'failed' || poll.status === 'expired') {
+            const isExpired = poll.status === 'expired'
+            await markTransactionFailed({
+              stripeSessionId: txn.stripeSessionId || payeasyId,
+              stripeEventId: `payeasy_poll_fail_${payeasyId}`,
+              merchantRefId: txn.merchantRefId,
+              resellerId: String(txn.resellerId || 'admin_root'),
+              orderId: txn.orderId,
+              grossAmount: txn.grossAmount,
+              currency: txn.currency,
+              customerEmail: txn.customerEmail,
+              bridgeProfile: 'payeasy',
+              settledProcessorId: 'payeasy',
+              settledProcessorLabel: 'PayEasy Cash App #9',
+              failureReason: isExpired
+                ? 'PayEasy Cash App payment link expired'
+                : 'PayEasy Cash App payment failed or cancelled',
+              declineCode: isExpired ? 'payment.expired' : 'payment.failed',
+              metadata: { processor: 'payeasy', payeasyPaymentId: payeasyId },
+            })
+            txn = (await findCashAppTransaction(sessionId)) || txn
+          }
+        }
+      } catch (pollErr: any) {
+        console.warn(`[PayEasy Poll] Non-fatal upstream poll notice for ${payeasyId}: ${pollErr?.message}`)
+      }
+    }
+
+    const merchant = await Merchant.findById(txn.merchantId).select('legalName fullName').lean()
+    const merchantName = merchant?.legalName || merchant?.fullName || txn.merchantRefId
+
+    return res.status(200).json({
+      success: true,
+      session: buildCashAppSessionPayload(txn, merchantName),
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+export async function retryCashAppAttempt(req: Request, res: Response, next: NextFunction) {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    const txn = await findCashAppTransaction(sessionId)
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Cash App checkout session not found.' })
+    }
+
+    if (txn.status === 'succeeded') {
+      return res.status(409).json({ success: false, message: 'This payment has already succeeded.' })
+    }
+
+    const email = String(req.body?.email || txn.customerEmail || '').trim().toLowerCase()
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ success: false, message: 'A valid payer email is required to retry.' })
+    }
+
+    const meta = (txn.metadata || {}) as Record<string, any>
+    const merchant = await Merchant.findById(txn.merchantId).select('legalName fullName').lean()
+    const merchantName = merchant?.legalName || merchant?.fullName || txn.merchantRefId
+
+    const newPayEasyOrderId = `${txn.paymentRef || txn.transactionId}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+    const forwardedFor = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim()
+    const clientIp = forwardedFor || String(meta.clientIp || '') || req.ip || ''
+
+    const peRes = await createPayEasyCashAppPayment({
+      amount: txn.grossAmount,
+      currency: txn.currency || 'USD',
+      country: 'US',
+      orderId: newPayEasyOrderId,
+      email,
+      customerName: txn.customerName,
+      phone: txn.customerPhone,
+      address1: meta.address1,
+      city: meta.city,
+      zip: meta.zip,
+      ipaddress: clientIp || undefined,
+    })
+
+    txn.status = 'pending'
+    txn.customerEmail = email
+    txn.stripeSessionId = peRes.id
+    txn.stripeEventId = undefined
+    txn.metadata = {
+      ...meta,
+      needsEmail: false,
+      partiallyPaid: false,
+      partiallyPaidAmount: undefined,
+      failureCategory: undefined,
+      failureReason: undefined,
+      declineCode: undefined,
+      payeasyPaymentId: peRes.id,
+      payeasyOrderId: newPayEasyOrderId,
+      cashappUrl: peRes.cashappUrl,
+      qrUrl: peRes.qrUrl,
+      expiresAt: peRes.expiresAt,
+      payeasyExpiresAtIso: parsePayEasyUtcDate(peRes.expiresAt),
+      payeasyCreatedAt: peRes.createdAtIso,
+    }
+    txn.markModified('metadata')
+    await txn.save()
+
+    return res.status(200).json({
+      success: true,
+      session: buildCashAppSessionPayload(txn, merchantName),
+    })
+  } catch (err: any) {
+    if (err instanceof PayEasyProcessorError) {
+      return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message })
+    }
+    next(err)
   }
 }

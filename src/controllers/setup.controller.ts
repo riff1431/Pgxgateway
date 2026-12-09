@@ -30,6 +30,7 @@ import {
   serializeStripeRotatorSettings,
 } from '../services/stripeRotator.service.js'
 import { sendTestBridgeAlertEmail } from '../services/bridgeAlert.service.js'
+import { PAYEASY_DEFAULT_WEBHOOK_URL, testPayEasyApiConnection } from '../services/payeasy.service.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { AdminRequest } from '../middleware/admin.middleware.js'
 import { config as envConfig } from '../config/env.js'
@@ -191,6 +192,57 @@ function serializeNowPaymentsSettings(np?: ISystemConfig['nowPayments']) {
     enabled: Boolean(np?.enabled),
     isConfigured: Boolean(np?.isConfigured),
   }
+}
+
+function serializePayEasySettings(pe?: ISystemConfig['payeasy']) {
+  const siteId = (pe?.siteId || '').trim()
+  return {
+    enabled: Boolean(pe?.enabled),
+    isConfigured: Boolean(siteId && pe?.apiToken),
+    siteId,
+    apiToken: maskSecretValue(pe?.apiToken),
+    webhookSecret: maskSecretValue(pe?.webhookSecret),
+    hasApiToken: Boolean(pe?.apiToken),
+    hasWebhookSecret: Boolean(pe?.webhookSecret),
+    webhookUrl: (pe?.webhookUrl || '').trim() || PAYEASY_DEFAULT_WEBHOOK_URL,
+  }
+}
+
+function applyPayEasySettingsUpdate(config: ISystemConfig, incoming: Record<string, unknown>) {
+  if (!config.payeasy) {
+    config.payeasy = {
+      enabled: false,
+      isConfigured: false,
+      siteId: '',
+      apiToken: '',
+      webhookSecret: '',
+      webhookUrl: PAYEASY_DEFAULT_WEBHOOK_URL,
+    }
+  }
+
+  if (typeof incoming.siteId === 'string') {
+    config.payeasy.siteId = incoming.siteId.trim()
+  }
+
+  for (const field of ['apiToken', 'webhookSecret'] as const) {
+    const val = incoming[field]
+    if (typeof val === 'string') {
+      const trimmed = val.trim()
+      if (!trimmed.includes('••••') && !trimmed.includes('...')) {
+        config.payeasy[field] = trimmed
+      }
+    }
+  }
+
+  if (typeof incoming.webhookUrl === 'string' && incoming.webhookUrl.trim()) {
+    config.payeasy.webhookUrl = incoming.webhookUrl.trim()
+  }
+  if (typeof incoming.enabled === 'boolean') {
+    config.payeasy.enabled = incoming.enabled
+  }
+
+  config.payeasy.isConfigured = Boolean(config.payeasy.siteId && config.payeasy.apiToken)
+  config.markModified('payeasy')
 }
 
 function serializeWalletBridgeSettings(
@@ -371,6 +423,7 @@ export async function getPlatformSettings(req: AdminRequest, res: Response, next
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
         stripeRotator: serializeStripeRotatorSettings(config),
+        payeasy: serializePayEasySettings(config.payeasy),
         ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
         cryptoWallets: {
@@ -531,6 +584,10 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
       }
 
       config.onePay.isConfigured = Boolean(config.onePay.liveApiKey || config.onePay.testApiKey)
+    }
+
+    if (req.body.payeasy && typeof req.body.payeasy === 'object') {
+      applyPayEasySettingsUpdate(config, req.body.payeasy as Record<string, unknown>)
     }
 
     if (req.body.nowPayments) {
@@ -702,6 +759,7 @@ export async function updatePlatformSettings(req: AdminRequest, res: Response, n
         card2crypto: serializeWalletBridgeSettings('card2crypto', config.card2crypto),
         ultimate: serializeUltimateSettings(config.ultimate),
         stripeRotator: serializeStripeRotatorSettings(config),
+        payeasy: serializePayEasySettings(config.payeasy),
         ecomBridges: serializeEcomBridgesSettings(config.ecomBridges),
         nowPayments: serializeNowPaymentsSettings(config.nowPayments),
       },
@@ -818,6 +876,29 @@ export async function testStripeBridgeAlertEmail(req: AdminRequest, res: Respons
     return res.status(500).json({
       success: false,
       message: error?.message || 'Failed to dispatch test alert email.',
+    })
+  }
+}
+
+export async function testPayEasyConnection(req: AdminRequest, res: Response) {
+  try {
+    const rawSiteId = typeof req.body?.siteId === 'string' ? req.body.siteId.trim() : undefined
+    const rawToken = typeof req.body?.apiToken === 'string' ? req.body.apiToken.trim() : undefined
+    const cleanToken =
+      rawToken && !rawToken.includes('••••') && !rawToken.includes('...') ? rawToken : undefined
+
+    const outcome = await testPayEasyApiConnection({
+      siteId: rawSiteId || undefined,
+      apiToken: cleanToken,
+    })
+    return res.status(outcome.ok ? 200 : outcome.statusCode || 400).json({
+      success: outcome.ok,
+      message: outcome.message,
+    })
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error?.message || 'Failed to verify PayEasy Cash App connection.',
     })
   }
 }

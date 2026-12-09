@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'payeasy'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
@@ -13,7 +13,17 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'ultimate',
   'zenvora',
   'rotator',
+  'payeasy',
 ] as const
+
+export interface IPayEasyConfig {
+  enabled: boolean
+  isConfigured: boolean
+  siteId: string
+  apiToken: string
+  webhookSecret: string
+  webhookUrl: string
+}
 
 export interface IEcomBridgeStripeCredentials {
   testPublishableKey: string
@@ -114,6 +124,7 @@ export interface ISystemConfig extends Document {
   card2crypto?: IWalletBridgeConfig
   ultimate?: IUltimateGatewayConfig
   stripeRotator?: IStripeRotatorConfig
+  payeasy?: IPayEasyConfig
   ecomBridges?: IEcomBridgesStripeConfig
   nowPayments?: {
     apiKey: string
@@ -292,6 +303,14 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       healthMonitorEnabled: { type: Boolean, default: true },
       alertEmail: { type: String, default: 'Register@pgxgateway.com', trim: true },
       alertCooldownMinutes: { type: Number, default: 30, min: 5, max: 1440 },
+    },
+    payeasy: {
+      enabled: { type: Boolean, default: false },
+      isConfigured: { type: Boolean, default: false },
+      siteId: { type: String, default: '', trim: true },
+      apiToken: { type: String, default: '', trim: true },
+      webhookSecret: { type: String, default: '', trim: true },
+      webhookUrl: { type: String, default: 'https://api.pgxgateway.com/api/v1/webhooks/payeasy', trim: true },
     },
     ecomBridges: {
       marketplace: createEcomBridgeStripeSchemaFields(),
