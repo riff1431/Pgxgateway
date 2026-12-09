@@ -106,7 +106,7 @@ const ResellerConfigSchema = new Schema<IResellerConfig>(
     },
     feeSettings: {
       basePlatformFee: { type: Number, default: 9.0, min: 0 },
-      merchantFeeRate: { type: Number, default: 12.0, min: 9.0 },
+      merchantFeeRate: { type: Number, default: 12.0, min: 0 },
     },
     prepaidBalance: { type: Number, default: 0 },
     totalVolumeProcessed: { type: Number, default: 0 },

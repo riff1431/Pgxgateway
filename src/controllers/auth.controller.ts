@@ -8,6 +8,11 @@ import { signToken } from '../utils/jwt.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
 import { sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service.js'
 import { sanitizeMerchantForClient } from '../utils/merchantVisibility.js'
+import {
+  bridgeToConfigKey,
+  formatOfferTermsFromGatewayRule,
+} from '../utils/gatewayRules.js'
+import { VALID_BRIDGE_PROFILES } from '../models/SystemConfig.js'
 
 export async function register(req: Request, res: Response, next: NextFunction) {
   try {
@@ -53,6 +58,45 @@ export async function register(req: Request, res: Response, next: NextFunction) 
         ? resellerId.trim()
         : 'admin_root'
 
+    const resellerDoc =
+      assignedResellerId !== 'admin_root'
+        ? await ResellerConfig.findOne({ resellerId: assignedResellerId }).lean()
+        : null
+    const inheritedBridge =
+      resellerDoc?.defaultBridge && VALID_BRIDGE_PROFILES.includes(resellerDoc.defaultBridge)
+        ? resellerDoc.defaultBridge
+        : 'marketplace'
+
+    const inheritedRule = resellerDoc
+      ? {
+          enabled: true,
+          feeRate:
+            resellerDoc.feeSettings?.merchantFeeRate ??
+            resellerDoc.pricing?.wholesalePct ??
+            9.0,
+          fixedFeeCents: resellerDoc.pricing?.wholesaleFixedCents ?? 0,
+          holdDays: resellerDoc.pricing?.holdDays ?? 14,
+          reserveRate: resellerDoc.pricing?.reserveRate ?? 10,
+          reserveDays: resellerDoc.pricing?.reserveDays ?? 60,
+        }
+      : null
+
+    const inheritedGatewayConfigs = inheritedRule
+      ? { [bridgeToConfigKey(inheritedBridge)]: inheritedRule }
+      : undefined
+
+    const inheritedOfferTerms = inheritedRule ? formatOfferTermsFromGatewayRule(inheritedRule) : {}
+    const inheritedSetupFeeStr =
+      resellerDoc?.pricing?.setupFee !== undefined
+        ? resellerDoc.pricing.setupFee === 0
+          ? '$0'
+          : `$${resellerDoc.pricing.setupFee.toLocaleString('en-US')}`
+        : ''
+    const inheritedMonthlyFeeStr =
+      resellerDoc?.pricing?.monthlyFee !== undefined
+        ? `$${resellerDoc.pricing.monthlyFee} / month`
+        : ''
+
     // Create merchant record (Step 1 complete)
     const merchant = await Merchant.create({
       fullName: fullName.trim(),
@@ -62,6 +106,8 @@ export async function register(req: Request, res: Response, next: NextFunction) 
       telegram: telegram?.trim(),
       password,
       resellerId: assignedResellerId,
+      assignedBridge: inheritedBridge,
+      ...(inheritedGatewayConfigs ? { gatewayConfigs: inheritedGatewayConfigs } : {}),
       websiteDomain: websiteDomain?.trim() || '',
       website: websiteDomain?.trim() || '',
       gitRepoUrl: gitRepoUrl?.trim() || '',
@@ -69,22 +115,24 @@ export async function register(req: Request, res: Response, next: NextFunction) 
       currentStep: 1,
       applicationStatus: 'draft',
       offer: {
-        rate: '',
-        volume: '',
-        settlement: '',
-        reserve: '',
-        setupFee: '',
-        monthlyFee: '',
+        rate: inheritedOfferTerms.rate || '',
+        volume: resellerDoc ? 'Up to $250,000' : '',
+        settlement: inheritedOfferTerms.settlement || '',
+        reserve: inheritedOfferTerms.reserve || '',
+        setupFee: inheritedSetupFeeStr,
+        monthlyFee: inheritedMonthlyFeeStr,
         isAvailable: false,
         accepted: false,
       },
     })
 
+    const resellerBrandName = resellerDoc?.branding?.siteName || 'PGX Gateway'
+
     // Seed default notifications matching the frontend "Messages (2)" badge
     await Notification.create([
       {
         merchantId: merchant._id,
-        title: 'Welcome to PGX Gateway',
+        title: `Welcome to ${resellerBrandName}`,
         content: 'Your merchant account has been initiated. Proceed with business & document verification.',
         type: 'system',
       },

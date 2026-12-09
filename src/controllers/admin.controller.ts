@@ -2364,6 +2364,7 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
       password,
       merchantFeeRate,
       payoutTerms,
+      defaultBridge,
       domains,
       branding,
       pricing,
@@ -2463,12 +2464,16 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
       supportTelegram: typeof branding?.supportTelegram === 'string' ? branding.supportTelegram.trim() : '',
     }
 
+    const resolvedDefaultBridge =
+      defaultBridge && VALID_BRIDGE_PROFILES.includes(defaultBridge) ? defaultBridge : 'marketplace'
+
     const newReseller = await ResellerConfig.create({
       resellerId,
       name: name.trim(),
       email: normalizedEmail,
       passwordHash,
       status: 'active',
+      defaultBridge: resolvedDefaultBridge,
       feeSettings: {
         basePlatformFee: wholesalePctNum,
         merchantFeeRate: finalFeeRate,
@@ -2487,6 +2492,7 @@ export async function createResellerTenant(req: AdminRequest, res: Response, nex
         resellerId: newReseller.resellerId,
         name: newReseller.name,
         email: newReseller.email,
+        defaultBridge: newReseller.defaultBridge,
         feeSettings: newReseller.feeSettings,
         domains: newReseller.domains,
         branding: newReseller.branding,
