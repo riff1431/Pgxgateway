@@ -263,6 +263,8 @@ export interface PaymentDueTxnInput {
   rollingReserveReleaseAt?: Date | string
   rollingReserveStatus?: 'locked' | 'released'
   status?: string
+  bridgeProfile?: string
+  metadata?: Record<string, unknown>
   createdAt?: Date | string
 }
 
@@ -293,6 +295,8 @@ export interface PaymentDueTrancheItem {
   remainingDueAmount: number
   holdDays?: number
   reserveRate?: number
+  bridgeCode?: string
+  bridgeLabel?: string
 }
 
 export interface PaymentDueMerchantGroup {
@@ -347,6 +351,63 @@ function addDaysUtcKey(dateKey: string, days: number): string {
 
 function roundMoney(n: number): number {
   return Math.round(n * 100) / 100
+}
+
+function resolveTxnBridgeDisplay(
+  txn: Pick<PaymentDueTxnInput, 'transactionId' | 'bridgeProfile' | 'metadata'>
+): { bridgeCode: string; bridgeLabel: string } {
+  const meta = (txn.metadata || {}) as Record<string, unknown>
+  const rawBp = String(txn.bridgeProfile || '').trim().toLowerCase()
+  const settled = String(meta.settledProcessor || '').trim().toLowerCase()
+  const routed = String(meta.routedBridge || '').trim().toLowerCase()
+  const routedLabel = String(meta.settledProcessorLabel || meta.routedBridgeLabel || '').trim()
+
+  if (!rawBp) {
+    if (String(txn.transactionId || '').startsWith('TXN_PGX_')) {
+      return { bridgeCode: 'legacy_stripe', bridgeLabel: 'Original Stripe (Direct)' }
+    }
+    return { bridgeCode: 'legacy_ecom_1', bridgeLabel: 'Early E-Com / Bridge #1' }
+  }
+
+  if (rawBp === 'rotator') {
+    const sub = settled || routed
+    const subLabel =
+      sub === 'leads'
+        ? 'PGX Leads #2'
+        : sub === 'zenvora'
+          ? 'Zenvora #7'
+          : sub === 'marketplace'
+            ? 'Market #1'
+            : routedLabel || (sub ? sub : 'Pool')
+    return { bridgeCode: sub ? `rotator_${sub}` : 'rotator', bridgeLabel: `Rotator #8 → ${subLabel}` }
+  }
+
+  if (rawBp === 'ultimate') {
+    const subLabel =
+      settled === '1pay'
+        ? '1pay #3'
+        : settled === 'paygate'
+          ? 'PayGate #4'
+          : settled === 'card2crypto'
+            ? 'C2C #5'
+            : 'All-in-One'
+    return { bridgeCode: settled ? `ultimate_${settled}` : 'ultimate', bridgeLabel: `Ultimate #6 → ${subLabel}` }
+  }
+
+  const labelMap: Record<string, string> = {
+    marketplace: 'PGX MarketPlace (Bridge #1)',
+    leads: 'PGX Leads (Bridge #2)',
+    '1pay': '1pay.cx (Bridge #3)',
+    paygate: 'PayGate.to (Bridge #4)',
+    card2crypto: 'Card2Crypto (Bridge #5)',
+    zenvora: 'Zenvora Digital (Bridge #7)',
+    payeasy: 'PayEasy Cash App (Bridge #9)',
+  }
+
+  return {
+    bridgeCode: rawBp,
+    bridgeLabel: labelMap[rawBp] || rawBp.toUpperCase(),
+  }
 }
 
 function formatDayLabel(dateKey: string, todayKey: string): string {
@@ -405,6 +466,7 @@ export function buildPaymentDueSchedule(params: {
 
     const list = tranchesByMerchant.get(merchantKey) || []
     const createdFallback = txn.createdAt ? new Date(txn.createdAt) : anchor
+    const { bridgeCode, bridgeLabel } = resolveTxnBridgeDisplay(txn)
 
     if (netSettlement > 0) {
       const effectiveHoldAt =
@@ -426,6 +488,8 @@ export function buildPaymentDueSchedule(params: {
         originalDueAmount: netSettlement,
         remainingDueAmount: netSettlement,
         holdDays: txn.settlementHoldDays ?? 14,
+        bridgeCode,
+        bridgeLabel,
       })
     }
 
@@ -445,6 +509,8 @@ export function buildPaymentDueSchedule(params: {
         originalDueAmount: roundMoney(reserve),
         remainingDueAmount: roundMoney(reserve),
         reserveRate: txn.rollingReserveRate ?? 10,
+        bridgeCode,
+        bridgeLabel,
       })
     }
 
@@ -516,6 +582,8 @@ export function buildPaymentDueSchedule(params: {
         remainingDueAmount: item.remainingDueAmount,
         holdDays: item.holdDays,
         reserveRate: item.reserveRate,
+        bridgeCode: item.bridgeCode,
+        bridgeLabel: item.bridgeLabel,
       })
       map.set(item.merchantKey, existing)
     }

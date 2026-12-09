@@ -3276,7 +3276,7 @@ export async function getPaymentDueLedger(req: AdminRequest, res: Response, next
 
     const transactions = await Transaction.find(txnFilter)
       .select(
-        'transactionId merchantId merchantRefId resellerId orderId customerEmail grossAmount platformFeeAmount resellerFeeAmount merchantNetAmount rollingReserveRate rollingReserveAmount settlementHoldDays settlementEligibleAt settlementStatus rollingReserveReleaseAt rollingReserveStatus status createdAt'
+        'transactionId merchantId merchantRefId resellerId orderId customerEmail bridgeProfile metadata grossAmount platformFeeAmount resellerFeeAmount merchantNetAmount rollingReserveRate rollingReserveAmount settlementHoldDays settlementEligibleAt settlementStatus rollingReserveReleaseAt rollingReserveStatus status createdAt'
       )
       .sort({ createdAt: 1 })
       .lean()
