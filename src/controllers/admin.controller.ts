@@ -254,14 +254,32 @@ export async function getApplications(req: AdminRequest, res: Response, next: Ne
       andConditions.push({ hasUnreadAdminMessage: true })
     }
 
-    if (search && typeof search === 'string') {
-      const regex = new RegExp(search.trim(), 'i')
+    if (search && typeof search === 'string' && search.trim()) {
+      const raw = search.trim()
+      const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const regex = new RegExp(escaped, 'i')
+      const withoutAt = raw.replace(/^@+/, '').trim()
+      const telegramRegex =
+        withoutAt && withoutAt !== raw
+          ? new RegExp(withoutAt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+          : regex
+      const digitsOnly = raw.replace(/\D/g, '')
+      const digitRegex =
+        digitsOnly.length >= 4 ? new RegExp(digitsOnly.split('').join('[^\\d]*')) : null
+
       andConditions.push({
         $or: [
           { fullName: regex },
           { businessEmail: regex },
           { legalName: regex },
           { phone: regex },
+          { whatsapp: regex },
+          { telegram: regex },
+          ...(telegramRegex !== regex ? [{ telegram: telegramRegex }] : []),
+          { refId: regex },
+          { website: regex },
+          { websiteDomain: regex },
+          ...(digitRegex ? [{ phone: digitRegex }, { whatsapp: digitRegex }] : []),
         ],
       })
     }
