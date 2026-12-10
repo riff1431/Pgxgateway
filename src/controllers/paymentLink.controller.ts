@@ -211,7 +211,14 @@ export async function getPublicPaymentLink(req: Request, res: Response, next: Ne
 export async function initiatePaymentLinkCheckout(req: Request, res: Response, next: NextFunction) {
   try {
     const slug = String(req.params.slug || '').trim()
-    const { customerEmail, bridge } = req.body || {}
+    const {
+      customerEmail,
+      customerName,
+      customerPhone,
+      marketingConsent,
+      consentTextVersion,
+      bridge,
+    } = req.body || {}
 
     const link = await PaymentLink.findOne({ slug })
     if (!link) {
@@ -243,6 +250,11 @@ export async function initiatePaymentLinkCheckout(req: Request, res: Response, n
       currency: link.currency,
       orderId,
       customerEmail: customerEmail ? String(customerEmail).trim() : undefined,
+      customerName: customerName ? String(customerName).trim() : undefined,
+      customerPhone: customerPhone ? String(customerPhone).trim() : undefined,
+      marketingConsent: marketingConsent === true,
+      consentTextVersion: typeof consentTextVersion === 'string' ? consentTextVersion : undefined,
+      leadSource: 'payment_link',
       ipAddress: clientIp || undefined,
       frontendOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       productName: link.title,
