@@ -991,6 +991,57 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
     const clientOrigin = req.headers.origin || 'http://localhost:5173'
     const resolvedOrderId =
       typeof orderId === 'string' && orderId.trim() ? orderId.trim() : `ORD-${Date.now().toString().slice(-5)}`
+
+    // Enforce Name + Email + Phone capture for SGX white-label casino merchants:
+    // if an API caller omits any of them, route the payer through the hosted SGX checkout form first.
+    if (merchant.resellerId === 'reseller_sgx_payments') {
+      const cleanName = typeof customerName === 'string' ? customerName.trim() : ''
+      const cleanEmail = typeof customerEmail === 'string' ? customerEmail.trim() : ''
+      const phoneDigits = typeof customerPhone === 'string' ? customerPhone.replace(/\D/g, '') : ''
+
+      if (!cleanName || !cleanEmail || !cleanEmail.includes('@') || phoneDigits.length < 7) {
+        const resellerDoc = await ResellerConfig.findOne({ resellerId: merchant.resellerId })
+          .select('domains')
+          .lean()
+        const tenantBase = resellerDoc?.domains?.[0]
+          ? `https://${resellerDoc.domains[0]}`
+          : 'https://sgx-gateway.com'
+        const hostedParams = new URLSearchParams({
+          ref: String(merchant.refId || ''),
+          amount: String(numericAmount),
+          currency: String(currency || 'USD'),
+          orderId: resolvedOrderId,
+        })
+        if (cleanName) hostedParams.set('name', cleanName)
+        if (cleanEmail) hostedParams.set('email', cleanEmail)
+        if (typeof customerPhone === 'string' && customerPhone.trim()) {
+          hostedParams.set('phone', customerPhone.trim())
+        }
+        if (typeof productName === 'string' && productName.trim()) {
+          hostedParams.set('productName', productName.trim())
+        }
+        if (typeof successUrl === 'string' && /^https?:\/\//i.test(successUrl.trim())) {
+          hostedParams.set('successUrl', successUrl.trim())
+        }
+        if (typeof cancelUrl === 'string' && /^https?:\/\//i.test(cancelUrl.trim())) {
+          hostedParams.set('cancelUrl', cancelUrl.trim())
+        }
+        if (typeof requestedBridge === 'string' && requestedBridge.trim()) {
+          hostedParams.set('bridge', requestedBridge.trim())
+        }
+
+        return res.status(200).json({
+          success: true,
+          checkoutUrl: `${tenantBase}/checkout?${hostedParams.toString()}`,
+          sessionId: resolvedOrderId,
+          paymentRef: resolvedOrderId,
+          orderId: resolvedOrderId,
+          requiresCustomerDetails: true,
+          message: 'Customer full name, email, and phone number are required before payment.',
+        })
+      }
+    }
+
     const sharedQuery = `ref=${encodeURIComponent(String(merchant.refId || ''))}&amount=${encodeURIComponent(String(numericAmount))}&currency=${encodeURIComponent(String(currency || 'USD'))}&orderId=${encodeURIComponent(resolvedOrderId)}`
     const resolvedSuccessUrl =
       successUrl || `${clientOrigin}/checkout?${sharedQuery}&status=success&session_id={CHECKOUT_SESSION_ID}`
