@@ -989,10 +989,13 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
     }
 
     const clientOrigin = req.headers.origin || 'http://localhost:5173'
+    const resolvedOrderId =
+      typeof orderId === 'string' && orderId.trim() ? orderId.trim() : `ORD-${Date.now().toString().slice(-5)}`
+    const sharedQuery = `ref=${encodeURIComponent(String(merchant.refId || ''))}&amount=${encodeURIComponent(String(numericAmount))}&currency=${encodeURIComponent(String(currency || 'USD'))}&orderId=${encodeURIComponent(resolvedOrderId)}`
     const resolvedSuccessUrl =
-      successUrl || `${clientOrigin}/checkout?ref=${merchant.refId}&status=success&session_id={CHECKOUT_SESSION_ID}`
+      successUrl || `${clientOrigin}/checkout?${sharedQuery}&status=success&session_id={CHECKOUT_SESSION_ID}`
     const resolvedCancelUrl =
-      cancelUrl || `${clientOrigin}/checkout?ref=${merchant.refId}&status=cancelled`
+      cancelUrl || `${clientOrigin}/checkout?${sharedQuery}&status=cancelled`
 
     const result = await executeBridgeCheckoutForMerchant(merchant, {
       amount: numericAmount,
