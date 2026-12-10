@@ -9,10 +9,12 @@ import { emitToMerchant, WS_EVENTS } from './socket.service.js'
 import { reconcilePendingTransactions } from '../controllers/webhook.controller.js'
 import { runAutomatedNowPaymentsPayoutCycle } from './nowpayments.service.js'
 import { runProactiveStripeBridgeHealthCheck } from './bridgeAlert.service.js'
+import { runOnboardingFollowUpAutomation } from './onboardingEmail.service.js'
 
 let isCronRunning = false
 let isPendingReconcileRunning = false
 let isBridgeHealthCheckRunning = false
+let isOnboardingEmailRunning = false
 
 export async function runDailyReserveAndHoldEvaluation() {
   const now = new Date()
@@ -143,6 +145,26 @@ export function initCronJobs() {
       console.error('[Cron Service] Error evaluating monthly fee grace/suspensions:', error)
     }
   })
+
+  // Automated PGX onboarding email reminders (15-min missing docs + 24-hour management follow-up) every 5 minutes
+  cron.schedule('*/5 * * * *', async () => {
+    if (isOnboardingEmailRunning) return
+    isOnboardingEmailRunning = true
+    try {
+      const summary = await runOnboardingFollowUpAutomation()
+      if (summary.missingDocsSent > 0 || summary.managementSent > 0) {
+        console.log(
+          `[Cron Service] Onboarding emails dispatched: 15m_missing_docs=${summary.missingDocsSent}, 24h_management=${summary.managementSent}`
+        )
+      }
+    } catch (error) {
+      console.error('[Cron Service] Error in onboarding email automation:', error)
+    } finally {
+      isOnboardingEmailRunning = false
+    }
+  })
+
+  console.log('[Cron Service] Registered 5-Minute Onboarding Missing Docs (15m) & Management Follow-Up (24h) Email Job.')
 }
 
 export async function triggerManualSubscriptionCycle() {

@@ -215,6 +215,14 @@ export interface IMerchant extends Document {
     updatedAt?: Date
   }
 
+  // Automated Onboarding Email Follow-Ups
+  onboardingEmails?: {
+    missingDocsSentAt?: Date
+    missingDocsAttempts?: number
+    managementFollowUpSentAt?: Date
+    managementFollowUpAttempts?: number
+  }
+
   // Daily Disbursements / Deposit History (Sent by Admin or Auto-Payout)
   payoutHistory?: Array<{
     payoutId: string
@@ -623,6 +631,12 @@ const MerchantSchema = new Schema<IMerchant>(
     deskSortAt: { type: Date, default: Date.now },
     adminUnreadCount: { type: Number, default: 0 },
     hasUnreadAdminMessage: { type: Boolean, default: false },
+    onboardingEmails: {
+      missingDocsSentAt: { type: Date, index: true },
+      missingDocsAttempts: { type: Number, default: 0 },
+      managementFollowUpSentAt: { type: Date, index: true },
+      managementFollowUpAttempts: { type: Number, default: 0 },
+    },
   },
   {
     timestamps: true,

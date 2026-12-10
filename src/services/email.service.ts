@@ -250,3 +250,135 @@ export async function sendPaymentSuccessEmail(email: string, name: string, txn: 
   const result = await sendEmail({ to: email, subject, html })
   return result.success
 }
+
+function escapeEmailHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function buildPgxEmailWrapper(title: string, bodyHtml: string, footerNote: string): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>${escapeEmailHtml(title)}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #040714; color: #e2e8f0; margin: 0; padding: 24px 0; }
+    .container { max-width: 560px; margin: 0 auto; background: #070d24; border: 1px solid rgba(0, 240, 255, 0.25); border-radius: 16px; padding: 36px 32px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5); }
+    .logo { font-size: 24px; font-weight: 800; color: #ffffff; letter-spacing: -0.5px; margin-bottom: 24px; }
+    .logo span { color: #00f0ff; }
+    h1 { font-size: 20px; font-weight: 700; color: #ffffff; margin-top: 0; margin-bottom: 16px; }
+    p { font-size: 14px; line-height: 1.6; color: #cbd5e1; margin: 0 0 16px 0; }
+    .box { background: rgba(0, 240, 255, 0.06); border: 1px solid rgba(0, 240, 255, 0.28); border-radius: 10px; padding: 14px 16px; margin: 18px 0; }
+    .btn-container { text-align: center; margin: 28px 0; }
+    .btn { display: inline-block; background: linear-gradient(135deg, #00f0ff 0%, #a855f7 100%); color: #ffffff !important; text-decoration: none; font-weight: 700; font-size: 14px; padding: 14px 32px; border-radius: 10px; }
+    .footer { font-size: 12px; color: #64748b; margin-top: 28px; padding-top: 18px; border-top: 1px solid rgba(255, 255, 255, 0.08); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="logo">PGX <span>GATEWAY</span></div>
+    ${bodyHtml}
+    <div class="footer">
+      &copy; ${new Date().getFullYear()} PGX Gateway &bull; ${escapeEmailHtml(footerNote)}
+    </div>
+  </div>
+</body>
+</html>`
+}
+
+/**
+ * 15-minute post-registration email reminding new PGX merchants to upload minimum ID & company docs.
+ */
+export async function sendMissingDocsReminderEmail(params: {
+  email: string
+  name: string
+  refId?: string
+  missingItems: string[]
+}): Promise<boolean> {
+  const safeName = escapeEmailHtml(params.name || 'Merchant')
+  const dashboardUrl = 'https://pgxgateway.com/login'
+  const itemsHtml = params.missingItems
+    .map((item) => `<li style="margin: 6px 0; color: #f8fafc;">${escapeEmailHtml(item)}</li>`)
+    .join('')
+
+  const subject = 'Welcome to PGX Gateway — Complete Verification by Uploading Your Documents'
+  const bodyHtml = `
+    <h1>Welcome to PGX Gateway — Action Needed to Go Live</h1>
+    <p>Hello ${safeName},</p>
+    <p>Welcome aboard! Thank you for registering your merchant account${params.refId ? ` (<strong>${escapeEmailHtml(params.refId)}</strong>)` : ''} with PGX Gateway.</p>
+    <p>We noticed you haven&apos;t uploaded your minimum verification documents yet. To move your application into underwriting review, please sign in and upload:</p>
+    <div class="box">
+      <ul style="margin: 0; padding-left: 18px; font-size: 13px;">${itemsHtml}</ul>
+    </div>
+    <p>Once your documents are uploaded, our underwriting desk can finalize your account terms and activate your processing rails quickly.</p>
+    <div class="btn-container">
+      <a href="${dashboardUrl}" class="btn" target="_blank">Upload Documents Now</a>
+    </div>
+    <p style="font-size: 12px; color: #94a3b8;">Need help? Reply to this email or contact us at support@pgxgateway.com or WhatsApp +1 (437) 577-8785.</p>
+  `
+  const html = buildPgxEmailWrapper(subject, bodyHtml, 'Underwriting & Onboarding Desk • support@pgxgateway.com')
+  const text = `Hello ${params.name || 'Merchant'},\n\nWelcome to PGX Gateway! We noticed you haven't uploaded your verification documents yet.\n\nPlease upload:\n${params.missingItems.map((i) => `- ${i}`).join('\n')}\n\nSign in here to complete your onboarding: ${dashboardUrl}\n\nBest regards,\nPGX Gateway Onboarding Team`
+
+  const res = await sendEmail({
+    to: params.email,
+    subject,
+    html,
+    text,
+    from: 'PGX Gateway Onboarding <support@pgxgateway.com>',
+  })
+  return res.success
+}
+
+/**
+ * 24-hour management follow-up email for merchants who have not progressed toward going live.
+ */
+export async function sendManagementFollowUpEmail(params: {
+  email: string
+  name: string
+  refId?: string
+  legalName?: string
+  hasDocs: boolean
+}): Promise<boolean> {
+  const safeName = escapeEmailHtml(params.name || 'Partner')
+  const dashboardUrl = 'https://pgxgateway.com/login'
+  const progressLine = params.hasDocs
+    ? 'We noticed there has been no update on activating your account and going live since you registered 24 hours ago.'
+    : 'We noticed your profile is still waiting on verification details with no update toward going live since your registration 24 hours ago.'
+
+  const subject = 'Checking In From PGX Management — Ready to Help You Go Live'
+  const bodyHtml = `
+    <h1>No Update on Your Profile Going Live — How Can We Assist?</h1>
+    <p>Hello ${safeName},</p>
+    <p>This is a quick follow-up directly from the <strong>PGX Gateway Management Team</strong> regarding your application${params.legalName ? ` for <strong>${escapeEmailHtml(params.legalName)}</strong>` : ''}.</p>
+    <p>${progressLine}</p>
+    <div class="box">
+      <p style="margin: 0; font-size: 13px; color: #e2e8f0;">
+        <strong>What is stopping you from proceeding?</strong> Whether you have questions about required documents, custom pricing rates, integration, or setup timing, our management team can step in and assist you directly.
+      </p>
+    </div>
+    <p>You can jump straight back into your portal below, or simply reply directly to this email / message us on WhatsApp or Telegram so we can fast-track your setup.</p>
+    <div class="btn-container">
+      <a href="${dashboardUrl}" class="btn" target="_blank">Continue Onboarding to Go Live</a>
+    </div>
+    <p style="font-size: 12px; color: #94a3b8;">
+      Direct Management Desk: <strong style="color: #e2e8f0;">support@pgxgateway.com</strong> &bull;
+      WhatsApp: <strong style="color: #e2e8f0;">+1 (437) 577-8785</strong> &bull;
+      Telegram: <strong style="color: #e2e8f0;">@pgxsupport</strong>
+    </p>
+  `
+  const html = buildPgxEmailWrapper(subject, bodyHtml, 'Executive & Management Desk • PGX Gateway')
+  const text = `Hello ${params.name || 'Partner'},\n\nThis is a follow-up from the PGX Gateway Management Team.\n\n${progressLine}\n\nWhat is stopping you from proceeding? If there is anything blocking your onboarding, pricing terms, or integration, management is ready to assist directly.\n\nResume your application here: ${dashboardUrl}\nOr reach us on WhatsApp: +1 (437) 577-8785 / Telegram: @pgxsupport / Email: support@pgxgateway.com\n\nBest regards,\nPGX Gateway Management`
+
+  const res = await sendEmail({
+    to: params.email,
+    subject,
+    html,
+    text,
+    from: 'PGX Gateway Management <support@pgxgateway.com>',
+  })
+  return res.success
+}
