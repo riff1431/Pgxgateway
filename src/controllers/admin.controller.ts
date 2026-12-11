@@ -13,6 +13,7 @@ import { Lead } from '../models/Lead.js'
 import { Invoice } from '../models/Invoice.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
+import { sendEmail } from '../services/email.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 import { triggerManualSubscriptionCycle, runDailyReserveAndHoldEvaluation } from '../services/cron.service.js'
@@ -1052,6 +1053,24 @@ export async function requestMerchantLiveActivation(req: AdminRequest, res: Resp
       notification,
       unreadCount,
     })
+
+    emitToAdmins(WS_EVENTS.APPLICATION_UPDATED, {
+      merchantId: String(merchant._id),
+      refId: merchant.refId,
+      resellerId: merchant.resellerId,
+      liveActivationRequest: merchant.liveActivationRequest,
+      timestamp: new Date().toISOString(),
+    })
+
+    if (config.superAdmin?.email) {
+      const partnerLabel = req.admin?.resellerId || merchant.resellerId || 'Reseller'
+      const merchantLabel = merchant.legalName || merchant.fullName
+      void sendEmail({
+        to: config.superAdmin.email,
+        subject: `[PGX Admin] Live Activation Requested: ${merchantLabel} (${merchant.refId})`,
+        html: `<p>Partner <strong>${partnerLabel}</strong> requested Live Activation for merchant <strong>${merchantLabel}</strong> (Ref: <code>${merchant.refId}</code>, Email: ${merchant.businessEmail}).</p><p>Notes: ${merchant.liveActivationRequest?.notes || 'None'}</p>`,
+      }).catch(() => {})
+    }
 
     return res.status(200).json({
       success: true,
