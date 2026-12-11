@@ -569,15 +569,39 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         }
       }
 
-      offerWasProvided = true
       const isNowAvailable = offer.isAvailable !== undefined ? Boolean(offer.isAvailable) : true
+      const isSgxMerchant =
+        merchant.resellerId === 'reseller_sgx_payments' ||
+        String(merchant.resellerId || '').toLowerCase().includes('sgx')
+
+      if (isSgxMerchant && isNowAvailable) {
+        const nextRate = String(offer.rate ?? merchant.offer?.rate ?? '').trim()
+        const nextSettlement = String(offer.settlement ?? merchant.offer?.settlement ?? '').trim()
+        const nextReserve = String(offer.reserve ?? merchant.offer?.reserve ?? '').trim()
+        if (!nextRate || !nextSettlement || !nextReserve) {
+          return res.status(400).json({
+            success: false,
+            message: 'Please enter Rate, Settlement, and Reserve before sending the offer.',
+          })
+        }
+      }
+
+      offerWasProvided = true
       merchant.offer = {
-        rate: offer.rate || merchant.offer?.rate || '2.9% + $0.30',
-        volume: offer.volume || merchant.offer?.volume || 'Up to $250,000',
-        settlement: offer.settlement || merchant.offer?.settlement || 'Daily (Next Day)',
-        reserve: offer.reserve || merchant.offer?.reserve || '5% (90 Days)',
-        setupFee: offer.setupFee !== undefined ? String(offer.setupFee).trim() : (merchant.offer?.setupFee || '$999'),
-        monthlyFee: offer.monthlyFee !== undefined ? String(offer.monthlyFee).trim() : (merchant.offer?.monthlyFee || '$99 / month'),
+        rate: isSgxMerchant
+          ? String(offer.rate ?? merchant.offer?.rate ?? '').trim()
+          : offer.rate || merchant.offer?.rate || '2.9% + $0.30',
+        volume: isSgxMerchant
+          ? String(offer.volume !== undefined ? offer.volume : (merchant.offer?.volume || '')).trim()
+          : offer.volume || merchant.offer?.volume || 'Up to $250,000',
+        settlement: isSgxMerchant
+          ? String(offer.settlement ?? merchant.offer?.settlement ?? '').trim()
+          : offer.settlement || merchant.offer?.settlement || 'Daily (Next Day)',
+        reserve: isSgxMerchant
+          ? String(offer.reserve ?? merchant.offer?.reserve ?? '').trim()
+          : offer.reserve || merchant.offer?.reserve || '5% (90 Days)',
+        setupFee: offer.setupFee !== undefined ? String(offer.setupFee).trim() : (merchant.offer?.setupFee || (isSgxMerchant ? '$0' : '$999')),
+        monthlyFee: offer.monthlyFee !== undefined ? String(offer.monthlyFee).trim() : (merchant.offer?.monthlyFee || (isSgxMerchant ? '$0 / month' : '$99 / month')),
         isAvailable: isNowAvailable,
         accepted: offer.accepted !== undefined ? Boolean(offer.accepted) : (merchant.offer?.accepted || false),
         acceptedAt: merchant.offer?.acceptedAt || ((offer.accepted || merchant.offer?.accepted) ? new Date() : undefined),
@@ -682,17 +706,18 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         labels.push('Offer Active')
       }
     } else if (offerWasProvided && merchant.offer?.isAvailable) {
+      const offerSummary = [merchant.offer.rate, merchant.offer.volume].filter(Boolean).join(', ')
       if (merchant.offer.accepted) {
         notifTitle = 'Commercial Terms Updated 📋'
         notifContent =
           notes ||
-          `Your processing schedule has been updated (${merchant.offer.rate}, ${merchant.offer.volume}). Changes take effect immediately with no re-acceptance required.`
+          `Your processing schedule has been updated (${offerSummary}). Changes take effect immediately with no re-acceptance required.`
         labels.push('Terms Updated')
       } else {
         notifTitle = 'Processing Offer Submitted! 📋'
         notifContent =
           notes ||
-          `PGX Underwriting has generated your processing offer (${merchant.offer.rate}, ${merchant.offer.volume}). Please view your offer and accept to proceed.`
+          `Underwriting has generated your processing offer (${offerSummary}). Please view your offer and accept to proceed.`
         labels.push('Offer Available')
       }
     } else if (status === 'rejected') {

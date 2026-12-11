@@ -85,15 +85,20 @@ export async function register(req: Request, res: Response, next: NextFunction) 
       ? { [bridgeToConfigKey(inheritedBridge)]: inheritedRule }
       : undefined
 
-    const inheritedOfferTerms = inheritedRule ? formatOfferTermsFromGatewayRule(inheritedRule) : {}
+    const isSgxReseller =
+      assignedResellerId === 'reseller_sgx_payments' ||
+      assignedResellerId.toLowerCase().includes('sgx')
+
+    const inheritedOfferTerms =
+      inheritedRule && !isSgxReseller ? formatOfferTermsFromGatewayRule(inheritedRule) : {}
     const inheritedSetupFeeStr =
-      resellerDoc?.pricing?.setupFee !== undefined
+      !isSgxReseller && resellerDoc?.pricing?.setupFee !== undefined
         ? resellerDoc.pricing.setupFee === 0
           ? '$0'
           : `$${resellerDoc.pricing.setupFee.toLocaleString('en-US')}`
         : ''
     const inheritedMonthlyFeeStr =
-      resellerDoc?.pricing?.monthlyFee !== undefined
+      !isSgxReseller && resellerDoc?.pricing?.monthlyFee !== undefined
         ? `$${resellerDoc.pricing.monthlyFee} / month`
         : ''
 
@@ -116,7 +121,7 @@ export async function register(req: Request, res: Response, next: NextFunction) 
       applicationStatus: 'draft',
       offer: {
         rate: inheritedOfferTerms.rate || '',
-        volume: resellerDoc ? 'Up to $250,000' : '',
+        volume: resellerDoc && !isSgxReseller ? 'Up to $250,000' : '',
         settlement: inheritedOfferTerms.settlement || '',
         reserve: inheritedOfferTerms.reserve || '',
         setupFee: inheritedSetupFeeStr,
