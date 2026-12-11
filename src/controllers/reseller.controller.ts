@@ -56,6 +56,32 @@ export const ARXO_TIER_TERMS = {
   },
 } as const
 
+function normalizeArxoDocInput(raw: unknown, defaultName: string) {
+  if (!raw) return undefined
+  if (typeof raw === 'string') {
+    const url = raw.trim()
+    if (!url) return undefined
+    return {
+      name: defaultName,
+      url,
+      size: 'External URL',
+      uploadedAt: new Date(),
+    }
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as { url?: unknown; name?: unknown; size?: unknown }
+    const url = typeof obj.url === 'string' ? obj.url.trim() : ''
+    if (!url) return undefined
+    return {
+      name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : defaultName,
+      url,
+      size: typeof obj.size === 'string' && obj.size.trim() ? obj.size.trim() : 'External URL',
+      uploadedAt: new Date(),
+    }
+  }
+  return undefined
+}
+
 /**
  * Onboards an ARXO sub-merchant and assigns an immutable sequential ID (ARXO-0001, ARXO-0002...)
  * Endpoint: POST /api/v1/reseller/arxo/onboard
@@ -73,7 +99,14 @@ export async function onboardArxoMerchant(req: Request, res: Response, next: Nex
       tier = 1,
       assignedRate = 15.0,
       applicationId,
+      businessRegDoc,
+      directorIdDoc,
+      processingStatementDoc,
     } = req.body
+
+    const parsedBusinessRegDoc = normalizeArxoDocInput(businessRegDoc, 'KYB Business Registration')
+    const parsedDirectorIdDoc = normalizeArxoDocInput(directorIdDoc, 'KYC Director ID')
+    const parsedStatementDoc = normalizeArxoDocInput(processingStatementDoc, 'Processing Statement')
 
     if (!company || !email) {
       return res.status(400).json({
@@ -138,6 +171,9 @@ export async function onboardArxoMerchant(req: Request, res: Response, next: Nex
       if (!merchant.applicationStatus || merchant.applicationStatus === 'draft') {
         merchant.applicationStatus = 'under_review'
       }
+      if (parsedBusinessRegDoc) merchant.businessRegDoc = parsedBusinessRegDoc
+      if (parsedDirectorIdDoc) merchant.directorIdDoc = parsedDirectorIdDoc
+      if (parsedStatementDoc) merchant.processingStatementDoc = parsedStatementDoc
       await merchant.save()
 
       return res.status(200).json({
@@ -177,6 +213,9 @@ export async function onboardArxoMerchant(req: Request, res: Response, next: Nex
       applicationStatus: 'under_review',
       currentStep: 3,
       agreedToTerms: true,
+      ...(parsedBusinessRegDoc ? { businessRegDoc: parsedBusinessRegDoc } : {}),
+      ...(parsedDirectorIdDoc ? { directorIdDoc: parsedDirectorIdDoc } : {}),
+      ...(parsedStatementDoc ? { processingStatementDoc: parsedStatementDoc } : {}),
       offer: {
         rate: `${numericRate}%`,
         volume: 'Standard ARXO Processing',
@@ -331,6 +370,88 @@ export async function getArxoApplicationByExternalId(req: Request, res: Response
         offer: merchant.offer,
         createdAt: merchant.createdAt,
         updatedAt: merchant.updatedAt,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+/**
+ * Attach KYC/KYB documents to an already registered ARXO merchant without re-onboarding
+ * Endpoint: POST /api/v1/reseller/arxo/documents
+ */
+export async function attachArxoMerchantDocuments(req: Request, res: Response, next: NextFunction) {
+  try {
+    const {
+      merchantId,
+      refId,
+      applicationId,
+      email,
+      businessRegDoc,
+      directorIdDoc,
+      processingStatementDoc,
+    } = req.body
+
+    const orConditions: Record<string, unknown>[] = []
+    if (merchantId && String(merchantId).trim()) {
+      orConditions.push({ _id: String(merchantId).trim() })
+    }
+    if (refId && String(refId).trim()) {
+      orConditions.push({ refId: String(refId).trim() })
+    }
+    if (applicationId && String(applicationId).trim()) {
+      orConditions.push({ 'offer.externalApplicationId': String(applicationId).trim() })
+    }
+    if (email && String(email).trim()) {
+      orConditions.push({ businessEmail: String(email).toLowerCase().trim() })
+    }
+
+    if (orConditions.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide at least one merchant identifier: refId, merchantId, applicationId, or email.',
+      })
+    }
+
+    const parsedBusinessRegDoc = normalizeArxoDocInput(businessRegDoc, 'KYB Business Registration')
+    const parsedDirectorIdDoc = normalizeArxoDocInput(directorIdDoc, 'KYC Director ID')
+    const parsedStatementDoc = normalizeArxoDocInput(processingStatementDoc, 'Processing Statement')
+
+    if (!parsedBusinessRegDoc && !parsedDirectorIdDoc && !parsedStatementDoc) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide at least one document (businessRegDoc, directorIdDoc, or processingStatementDoc) with a valid url.',
+      })
+    }
+
+    const merchant = await Merchant.findOne({
+      resellerId: 'ARXO',
+      $or: orConditions,
+    })
+
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        error: 'ARXO merchant not found for the provided identifier.',
+      })
+    }
+
+    if (parsedBusinessRegDoc) merchant.businessRegDoc = parsedBusinessRegDoc
+    if (parsedDirectorIdDoc) merchant.directorIdDoc = parsedDirectorIdDoc
+    if (parsedStatementDoc) merchant.processingStatementDoc = parsedStatementDoc
+
+    await merchant.save()
+
+    return res.status(200).json({
+      success: true,
+      message: 'Documents attached to ARXO merchant successfully.',
+      refId: merchant.refId,
+      merchantId: merchant._id,
+      documents: {
+        businessRegDoc: merchant.businessRegDoc || null,
+        directorIdDoc: merchant.directorIdDoc || null,
+        processingStatementDoc: merchant.processingStatementDoc || null,
       },
     })
   } catch (error) {
