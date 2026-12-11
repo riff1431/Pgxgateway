@@ -6,6 +6,7 @@ import {
 import { Transaction } from '../models/Transaction.js'
 import { Merchant } from '../models/Merchant.js'
 import { emitToMerchant, WS_EVENTS } from './socket.service.js'
+import { addBusinessDays } from '../utils/ledgerMath.js'
 import { reconcilePendingTransactions } from '../controllers/webhook.controller.js'
 import { runAutomatedNowPaymentsPayoutCycle } from './nowpayments.service.js'
 import { runProactiveStripeBridgeHealthCheck } from './bridgeAlert.service.js'
@@ -20,20 +21,43 @@ export async function runDailyReserveAndHoldEvaluation() {
   const now = new Date()
   console.log(`[Cron Service] [${now.toISOString()}] Running settlement hold & rolling reserve evaluation...`)
 
-  // 1. Mature settlement holds (e.g. 14 days or 30 days passed)
-  const maturedHolds = await Transaction.updateMany(
-    {
-      status: 'succeeded',
-      settlementStatus: 'on_hold',
-      settlementEligibleAt: { $lte: now },
-    },
-    {
-      $set: { settlementStatus: 'available' },
-    }
-  )
+  // 1. Mature settlement holds using business-day maturity (Mon-Fri excluding US bank holidays)
+  const holdCandidates = await Transaction.find({
+    status: 'succeeded',
+    settlementStatus: { $in: ['on_hold', 'available'] },
+  }).select('_id createdAt settlementHoldDays settlementEligibleAt settlementStatus')
 
-  if (maturedHolds.modifiedCount > 0) {
-    console.log(`[Cron Service] Matured ${maturedHolds.modifiedCount} transactions into available settlement.`)
+  let maturedCount = 0
+  for (const txn of holdCandidates) {
+    const holdDays = Number(txn.settlementHoldDays ?? 0)
+    const effectiveHoldAt =
+      txn.createdAt && holdDays > 0
+        ? addBusinessDays(new Date(txn.createdAt), holdDays)
+        : txn.settlementEligibleAt
+          ? new Date(txn.settlementEligibleAt)
+          : null
+
+    if (!effectiveHoldAt || isNaN(effectiveHoldAt.getTime())) continue
+
+    if (effectiveHoldAt.getTime() <= now.getTime()) {
+      if (txn.settlementStatus === 'on_hold') {
+        await Transaction.updateOne(
+          { _id: txn._id },
+          { $set: { settlementStatus: 'available', settlementEligibleAt: effectiveHoldAt } }
+        )
+        maturedCount += 1
+      }
+    } else if (txn.settlementStatus === 'available') {
+      // Restore premature calendar-day availability back to on_hold with business-day date
+      await Transaction.updateOne(
+        { _id: txn._id },
+        { $set: { settlementStatus: 'on_hold', settlementEligibleAt: effectiveHoldAt } }
+      )
+    }
+  }
+
+  if (maturedCount > 0) {
+    console.log(`[Cron Service] Matured ${maturedCount} transactions into available settlement.`)
   }
 
   // 2. Release rolling reserves (e.g. 60 days or 90 days passed)

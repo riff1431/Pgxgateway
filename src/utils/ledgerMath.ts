@@ -469,8 +469,10 @@ export function buildPaymentDueSchedule(params: {
     const { bridgeCode, bridgeLabel } = resolveTxnBridgeDisplay(txn)
 
     if (netSettlement > 0) {
+      // Always derive hold maturity from createdAt + business days when holdDays > 0
+      // so legacy calendar-day settlementEligibleAt values never cause premature overdue jumps.
       const effectiveHoldAt =
-        txn.settlementStatus === 'on_hold' && txn.createdAt && (txn.settlementHoldDays ?? 0) > 0
+        txn.createdAt && (txn.settlementHoldDays ?? 0) > 0
           ? addBusinessDays(createdFallback, txn.settlementHoldDays ?? 14)
           : txn.settlementEligibleAt
       const holdDateKey = toUtcDateKey(effectiveHoldAt, createdFallback)
