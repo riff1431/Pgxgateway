@@ -284,3 +284,56 @@ export async function getArxoOverview(req: Request, res: Response, next: NextFun
     next(error)
   }
 }
+
+/**
+ * Query an ARXO onboarding request by external applicationId to prevent duplicates
+ * Endpoint: GET /api/v1/reseller/arxo/application/:applicationId
+ */
+export async function getArxoApplicationByExternalId(req: Request, res: Response, next: NextFunction) {
+  try {
+    const applicationId = String(req.params.applicationId || '').trim()
+    if (!applicationId) {
+      return res.status(400).json({
+        success: false,
+        error: 'applicationId parameter is required.',
+      })
+    }
+
+    const merchant = await Merchant.findOne({
+      resellerId: 'ARXO',
+      'offer.externalApplicationId': applicationId,
+    }).select(
+      '_id refId legalName fullName businessEmail phone website tier applicationStatus accountMode setupStatus offer liveActivationRequest createdAt updatedAt'
+    )
+
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        error: 'No ARXO onboarding request found for that applicationId.',
+      })
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        merchantId: merchant._id,
+        refId: merchant.refId,
+        applicationId,
+        company: merchant.legalName || merchant.fullName,
+        email: merchant.businessEmail,
+        phone: merchant.phone,
+        website: merchant.website,
+        tier: merchant.offer?.tier || 1,
+        applicationStatus: merchant.applicationStatus,
+        accountMode: merchant.accountMode,
+        setupStatus: merchant.setupStatus,
+        liveActivationRequest: merchant.liveActivationRequest,
+        offer: merchant.offer,
+        createdAt: merchant.createdAt,
+        updatedAt: merchant.updatedAt,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}

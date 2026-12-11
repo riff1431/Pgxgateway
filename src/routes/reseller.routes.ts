@@ -3,6 +3,7 @@ import {
   authenticateResellerKey,
   onboardArxoMerchant,
   getArxoOverview,
+  getArxoApplicationByExternalId,
 } from '../controllers/reseller.controller.js'
 
 const router = Router()
@@ -12,6 +13,7 @@ router.use(authenticateResellerKey)
 
 // ARXO Pay specific endpoints
 router.post('/arxo/onboard', onboardArxoMerchant)
+router.get('/arxo/application/:applicationId', getArxoApplicationByExternalId)
 router.get('/arxo/overview', getArxoOverview)
 
 export default router
