@@ -17,12 +17,12 @@ let isPendingReconcileRunning = false
 let isBridgeHealthCheckRunning = false
 let isOnboardingEmailRunning = false
 
-export async function runDailyReserveAndHoldEvaluation() {
-  const now = new Date()
-  console.log(`[Cron Service] [${now.toISOString()}] Running settlement hold & rolling reserve evaluation...`)
-
-  // 1. Mature settlement holds using business-day maturity (Mon-Fri excluding US bank holidays)
+export async function reconcileBusinessDaySettlementHolds(
+  extraFilter: Record<string, unknown> = {},
+  now = new Date()
+): Promise<number> {
   const holdCandidates = await Transaction.find({
+    ...extraFilter,
     status: 'succeeded',
     settlementStatus: { $in: ['on_hold', 'available'] },
   }).select('_id createdAt settlementHoldDays settlementEligibleAt settlementStatus')
@@ -46,8 +46,16 @@ export async function runDailyReserveAndHoldEvaluation() {
           { $set: { settlementStatus: 'available', settlementEligibleAt: effectiveHoldAt } }
         )
         maturedCount += 1
+      } else if (
+        txn.settlementEligibleAt &&
+        Math.abs(new Date(txn.settlementEligibleAt).getTime() - effectiveHoldAt.getTime()) > 60_000
+      ) {
+        await Transaction.updateOne(
+          { _id: txn._id },
+          { $set: { settlementEligibleAt: effectiveHoldAt } }
+        )
       }
-    } else if (txn.settlementStatus === 'available') {
+    } else if (txn.settlementStatus === 'available' || (txn.settlementEligibleAt && Math.abs(new Date(txn.settlementEligibleAt).getTime() - effectiveHoldAt.getTime()) > 60_000)) {
       // Restore premature calendar-day availability back to on_hold with business-day date
       await Transaction.updateOne(
         { _id: txn._id },
@@ -55,6 +63,16 @@ export async function runDailyReserveAndHoldEvaluation() {
       )
     }
   }
+
+  return maturedCount
+}
+
+export async function runDailyReserveAndHoldEvaluation() {
+  const now = new Date()
+  console.log(`[Cron Service] [${now.toISOString()}] Running settlement hold & rolling reserve evaluation...`)
+
+  // 1. Mature settlement holds using business-day maturity (Mon-Fri excluding US bank holidays)
+  const maturedCount = await reconcileBusinessDaySettlementHolds({}, now)
 
   if (maturedCount > 0) {
     console.log(`[Cron Service] Matured ${maturedCount} transactions into available settlement.`)

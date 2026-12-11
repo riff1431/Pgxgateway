@@ -9,6 +9,7 @@ import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { isSetupPaymentPendingStatus, parseSetupFeeUSD } from '../utils/setupFee.js'
 import { getEnabledBridgesForMerchant, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 import { reconcilePendingIfStale } from './webhook.controller.js'
+import { reconcileBusinessDaySettlementHolds } from '../services/cron.service.js'
 import { buildRedactedOffer, sanitizeTransactionForClient } from '../utils/merchantVisibility.js'
 
 // Update Step 2: Business & Processing Information
@@ -484,18 +485,8 @@ export async function getMerchantTransactions(req: AuthRequest, res: Response, n
 
     const now = new Date()
 
-    // 1. Auto-mature 14-day (or 45-day) settlement holds if eligible date has passed
-    await Transaction.updateMany(
-      {
-        merchantRefId: merchant.refId,
-        status: 'succeeded',
-        settlementStatus: 'on_hold',
-        settlementEligibleAt: { $lte: now },
-      },
-      {
-        $set: { settlementStatus: 'available' },
-      }
-    )
+    // 1. Auto-mature settlement holds using business-day maturity (identical to Admin Pay Due ledger)
+    await reconcileBusinessDaySettlementHolds({ merchantRefId: merchant.refId }, now)
 
     // 2. Auto-release matured rolling reserves if reserve release date has passed
     const maturedReserves = await Transaction.find({
