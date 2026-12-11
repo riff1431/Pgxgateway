@@ -428,12 +428,17 @@ export async function executeMerchantMonthlyCharge(merchantId: string): Promise<
     adminNotes: `Monthly platform maintenance fee ($${baseMonthlyFee} in BTC). Settle via WhatsApp finance desk (+1 437 577-8785) with 0% processing fee.`,
   })
 
-  // Set subscription status
+  // Keep subscription in past_due (do NOT mark active or advance nextBillingDate +30d until actually paid)
+  const existingGraceEnd = merchant.subscription?.gracePeriodEnd
+    ? new Date(merchant.subscription.gracePeriodEnd)
+    : new Date(Date.now() + FORTY_EIGHT_HOURS_MS)
   merchant.subscription = {
     ...(merchant.subscription || { autoRenew: true }),
-    status: 'active',
+    status: 'past_due',
     monthlyFee: baseMonthlyFee,
-    nextBillingDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    nextBillingDate: merchant.subscription?.nextBillingDate || new Date(),
+    gracePeriodStart: merchant.subscription?.gracePeriodStart || new Date(),
+    gracePeriodEnd: existingGraceEnd,
     autoRenew: merchant.subscription?.autoRenew ?? true,
   }
   await merchant.save()
@@ -477,11 +482,14 @@ export async function runDailySubscriptionCycle(): Promise<{
   const now = new Date()
   await evaluateMonthlyMaintenanceGraceAndSuspensions(now)
 
-  // Find merchants that are active/past_due with autoRenew=true and nextBillingDate <= now
+  // Find merchants with a saved Stripe card that are due for off-session auto-charge
+  // (Manual/unpaid merchants are handled by evaluateMonthlyMaintenanceGraceAndSuspensions above)
   const dueMerchants = await Merchant.find({
     setupStatus: { $in: ['paid_setup', 'collab_submitted', 'in_development', 'in_progress', 'integration_testing', 'delivered', 'completed'] },
     'subscription.status': { $in: ['active', 'past_due'] },
     'subscription.autoRenew': true,
+    'subscription.waived': { $ne: true },
+    'subscription.stripeCustomerId': { $exists: true, $nin: [null, ''] },
     'subscription.nextBillingDate': { $lte: now },
   })
 
