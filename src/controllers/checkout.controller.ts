@@ -105,19 +105,50 @@ export async function executeBridgeCheckoutForMerchant(
     }
   }
 
+  // Real-time enforcement of monthly maintenance 48h grace expiry & suspension
+  const subStatus = merchant.subscription?.status
+  const isWaivedSub = Boolean(merchant.subscription?.waived)
+  const graceEndMs = merchant.subscription?.gracePeriodEnd
+    ? new Date(merchant.subscription.gracePeriodEnd).getTime()
+    : null
+  const graceExpired =
+    !isWaivedSub &&
+    subStatus === 'past_due' &&
+    graceEndMs !== null &&
+    !isNaN(graceEndMs) &&
+    graceEndMs <= Date.now()
+
+  if (graceExpired && merchant.accountMode === 'live') {
+    merchant.accountMode = 'suspended'
+    merchant.subscription = {
+      ...(merchant.subscription || { autoRenew: true, monthlyFee: 499 }),
+      status: 'suspended',
+      suspendedAt: new Date(),
+      suspendedReason: 'Monthly maintenance fee unpaid after 48-hour grace period',
+      autoRenew: merchant.subscription?.autoRenew ?? true,
+    }
+    await merchant.save().catch(() => {})
+  }
+
+  if (merchant.accountMode === 'suspended' || (!isWaivedSub && subStatus === 'suspended')) {
+    const isMaintSuspension =
+      subStatus === 'suspended' ||
+      Boolean(merchant.subscription?.suspendedReason?.toLowerCase().includes('maintenance'))
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        message: isMaintSuspension
+          ? 'This merchant account is suspended until the monthly maintenance fee is paid. Please complete payment in your dashboard or contact underwriting support.'
+          : 'This merchant account is suspended. Please contact underwriting support.',
+      },
+    }
+  }
+
   // Check 24-Hour Trial & Account Status Guardrails
   if (merchant.accountMode !== 'live') {
-    if (merchant.accountMode === 'suspended') {
-      return {
-        ok: false,
-        status: 403,
-        body: {
-          success: false,
-          code: 'ACCOUNT_SUSPENDED',
-          message: 'This merchant account is suspended. Please contact underwriting support.',
-        },
-      }
-    }
 
     if (merchant.accountMode === 'trial') {
       if (!merchant.trial?.isActive || merchant.trial?.status !== 'active' || !merchant.trial?.expiresAt) {

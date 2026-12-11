@@ -28,7 +28,8 @@ export function resolveMerchantLiveAnchorDate(merchant: {
   updatedAt?: Date | string
   createdAt?: Date | string
 }): Date {
-  const raw = merchant.liveActivatedAt || merchant.setupPaidAt || merchant.updatedAt || merchant.createdAt
+  // Never fall back to mutable updatedAt — balance/transaction saves would push the 30-day cycle forward.
+  const raw = merchant.liveActivatedAt || merchant.setupPaidAt || merchant.createdAt
   const d = raw ? new Date(raw) : new Date()
   return isNaN(d.getTime()) ? new Date() : d
 }
