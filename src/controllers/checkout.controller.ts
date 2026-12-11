@@ -105,32 +105,37 @@ export async function executeBridgeCheckoutForMerchant(
     }
   }
 
-  // Real-time enforcement of monthly maintenance 48h grace expiry & suspension
+  // Real-time enforcement of monthly maintenance 48h grace expiry & suspension (skipped while paused)
   const subStatus = merchant.subscription?.status
   const isWaivedSub = Boolean(merchant.subscription?.waived)
-  const graceEndMs = merchant.subscription?.gracePeriodEnd
-    ? new Date(merchant.subscription.gracePeriodEnd).getTime()
-    : null
-  const graceExpired =
-    !isWaivedSub &&
-    subStatus === 'past_due' &&
-    graceEndMs !== null &&
-    !isNaN(graceEndMs) &&
-    graceEndMs <= Date.now()
+  if (!config.pauseMonthlyMaintenance) {
+    const graceEndMs = merchant.subscription?.gracePeriodEnd
+      ? new Date(merchant.subscription.gracePeriodEnd).getTime()
+      : null
+    const graceExpired =
+      !isWaivedSub &&
+      subStatus === 'past_due' &&
+      graceEndMs !== null &&
+      !isNaN(graceEndMs) &&
+      graceEndMs <= Date.now()
 
-  if (graceExpired && merchant.accountMode === 'live') {
-    merchant.accountMode = 'suspended'
-    merchant.subscription = {
-      ...(merchant.subscription || { autoRenew: true, monthlyFee: 499 }),
-      status: 'suspended',
-      suspendedAt: new Date(),
-      suspendedReason: 'Monthly maintenance fee unpaid after 48-hour grace period',
-      autoRenew: merchant.subscription?.autoRenew ?? true,
+    if (graceExpired && merchant.accountMode === 'live') {
+      merchant.accountMode = 'suspended'
+      merchant.subscription = {
+        ...(merchant.subscription || { autoRenew: true, monthlyFee: 499 }),
+        status: 'suspended',
+        suspendedAt: new Date(),
+        suspendedReason: 'Monthly maintenance fee unpaid after 48-hour grace period',
+        autoRenew: merchant.subscription?.autoRenew ?? true,
+      }
+      await merchant.save().catch(() => {})
     }
-    await merchant.save().catch(() => {})
   }
 
-  if (merchant.accountMode === 'suspended' || (!isWaivedSub && subStatus === 'suspended')) {
+  if (
+    merchant.accountMode === 'suspended' ||
+    (!config.pauseMonthlyMaintenance && !isWaivedSub && subStatus === 'suspended')
+  ) {
     const isMaintSuspension =
       subStatus === 'suspended' ||
       Boolean(merchant.subscription?.suspendedReason?.toLowerCase().includes('maintenance'))

@@ -5,6 +5,7 @@ import { Transaction } from '../models/Transaction.js'
 import { Notification } from '../models/Notification.js'
 import { SystemConfig } from '../models/SystemConfig.js'
 import { chargeStripeOffSession } from './stripe.service.js'
+import { config } from '../config/env.js'
 import { emitToMerchant, emitToAdmins, WS_EVENTS } from './socket.service.js'
 
 function generateMaintenanceInvoiceNumber(): string {
@@ -71,6 +72,10 @@ export async function evaluateMonthlyMaintenanceGraceAndSuspensions(now = new Da
   enteredGrace: number
   suspended: number
 }> {
+  if (config.pauseMonthlyMaintenance) {
+    return { enteredGrace: 0, suspended: 0 }
+  }
+
   const merchants = await Merchant.find({
     accountMode: { $in: ['live', 'suspended'] },
     'subscription.waived': { $ne: true },
@@ -480,6 +485,17 @@ export async function runDailySubscriptionCycle(): Promise<{
 }> {
   console.log('[Subscription Engine] Starting daily maintenance billing evaluation...')
   const now = new Date()
+  if (config.pauseMonthlyMaintenance) {
+    console.log('[Subscription Engine] Monthly maintenance billing is temporarily paused (PAUSE_MONTHLY_MAINTENANCE).')
+    return {
+      timestamp: now.toISOString(),
+      totalEvaluated: 0,
+      succeeded: 0,
+      failed: 0,
+      invoiced: 0,
+      results: [],
+    }
+  }
   await evaluateMonthlyMaintenanceGraceAndSuspensions(now)
 
   // Find merchants with a saved Stripe card that are due for off-session auto-charge

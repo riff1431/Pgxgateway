@@ -76,4 +76,6 @@ export const config = {
     domain: process.env.MAILGUN_DOMAIN || 'pgxgateway.com',
     from: process.env.MAILGUN_FROM || 'PGX Gateway <support@pgxgateway.com>',
   },
+  // Temporarily pause 30-day monthly maintenance billing & auto-suspension; set PAUSE_MONTHLY_MAINTENANCE=false to re-enable
+  pauseMonthlyMaintenance: process.env.PAUSE_MONTHLY_MAINTENANCE !== 'false',
 }
