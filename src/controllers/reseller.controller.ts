@@ -129,14 +129,14 @@ export async function onboardArxoMerchant(req: Request, res: Response, next: Nex
         accepted: true,
         acceptedAt: new Date(),
       }
-      if (merchant.applicationStatus !== 'approved') {
-        merchant.applicationStatus = 'approved'
+      if (!merchant.accountMode) {
+        merchant.accountMode = 'trial'
       }
-      if (!merchant.accountMode || merchant.accountMode !== 'live') {
-        merchant.accountMode = req.body.mode === 'trial' ? 'trial' : 'live'
-        if (merchant.accountMode === 'live') {
-          merchant.setupStatus = 'completed'
-        }
+      if (!merchant.setupStatus) {
+        merchant.setupStatus = 'pending_payment'
+      }
+      if (!merchant.applicationStatus || merchant.applicationStatus === 'draft') {
+        merchant.applicationStatus = 'under_review'
       }
       await merchant.save()
 
@@ -172,9 +172,9 @@ export async function onboardArxoMerchant(req: Request, res: Response, next: Nex
       phone: phone ? String(phone).trim() : '+1-000-000-0000',
       website: website ? String(website).trim() : '',
       role: 'sub_merchant',
-      accountMode: req.body.mode === 'trial' ? 'trial' : 'live',
-      setupStatus: 'completed',
-      applicationStatus: 'approved',
+      accountMode: 'trial',
+      setupStatus: 'pending_payment',
+      applicationStatus: 'under_review',
       currentStep: 3,
       agreedToTerms: true,
       offer: {
