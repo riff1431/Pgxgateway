@@ -1,3 +1,4 @@
+import crypto from 'crypto'
 import { Request, Response, NextFunction } from 'express'
 import { Merchant } from '../models/Merchant.js'
 import { Notification } from '../models/Notification.js'
@@ -653,6 +654,62 @@ export async function updatePayoutSettings(req: AuthRequest, res: Response, next
       success: true,
       message: 'Payout destination settings saved successfully.',
       data: merchant.payoutSettings,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Update Merchant Payment Webhook URL (HTTP POST Events)
+export async function updateWebhookUrl(req: AuthRequest, res: Response, next: NextFunction) {
+  try {
+    const merchantId = req.user?._id
+    if (!merchantId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' })
+    }
+
+    const rawUrl = req.body?.webhookUrl
+    if (rawUrl !== undefined && typeof rawUrl !== 'string') {
+      return res.status(400).json({ success: false, message: 'Invalid webhook URL format.' })
+    }
+
+    const trimmedUrl = String(rawUrl || '').trim()
+    if (trimmedUrl) {
+      try {
+        const parsed = new URL(trimmedUrl)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return res.status(400).json({
+            success: false,
+            message: 'Webhook URL must start with http:// or https://.',
+          })
+        }
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: 'Please enter a valid http:// or https:// webhook URL.',
+        })
+      }
+    }
+
+    const merchant = await Merchant.findById(merchantId)
+    if (!merchant) {
+      return res.status(404).json({ success: false, message: 'Merchant not found.' })
+    }
+
+    merchant.webhookUrl = trimmedUrl
+    if (trimmedUrl && !merchant.webhookSecret) {
+      merchant.webhookSecret = crypto.randomBytes(24).toString('hex')
+    }
+    await merchant.save()
+
+    return res.status(200).json({
+      success: true,
+      message: trimmedUrl
+        ? 'Payment webhook URL saved successfully.'
+        : 'Payment webhook URL cleared.',
+      data: {
+        webhookUrl: merchant.webhookUrl || '',
+      },
     })
   } catch (error) {
     next(error)

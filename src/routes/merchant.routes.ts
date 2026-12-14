@@ -11,6 +11,7 @@ import {
   getMerchantByEmail,
   getMerchantTransactions,
   updatePayoutSettings,
+  updateWebhookUrl,
   submitMonthlyMaintenancePayment,
 } from '../controllers/merchant.controller.js'
 import { protect } from '../middleware/auth.middleware.js'
@@ -40,6 +41,8 @@ router.post('/avatar', uploadDocs.single('avatar'), uploadAvatar)
 router.patch('/avatar', uploadAvatar)
 router.get('/transactions', protect, getMerchantTransactions)
 router.put('/payout-settings', protect, updatePayoutSettings)
+router.put('/webhook', protect, updateWebhookUrl)
+router.patch('/webhook', protect, updateWebhookUrl)
 router.post(
   '/monthly-maintenance/pay',
   protect,
