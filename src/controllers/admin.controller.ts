@@ -14,6 +14,7 @@ import { Invoice } from '../models/Invoice.js'
 import { SetupMessage } from '../models/SetupMessage.js'
 import { emitToMerchant, emitToAdmins, isRoomConnected, WS_EVENTS } from '../services/socket.service.js'
 import { sendEmail } from '../services/email.service.js'
+import { DEFAULT_BRIDGE_ALERT_EMAIL } from '../services/bridgeAlert.service.js'
 import { uploadBufferToCloudinary } from '../config/cloudinary.js'
 import { syncMerchantMessageActivity } from '../utils/merchantActivity.js'
 import { triggerManualSubscriptionCycle, runDailyReserveAndHoldEvaluation } from '../services/cron.service.js'
@@ -1062,15 +1063,78 @@ export async function requestMerchantLiveActivation(req: AdminRequest, res: Resp
       timestamp: new Date().toISOString(),
     })
 
-    if (config.superAdmin?.email) {
-      const partnerLabel = req.admin?.resellerId || merchant.resellerId || 'Reseller'
-      const merchantLabel = merchant.legalName || merchant.fullName
-      void sendEmail({
-        to: config.superAdmin.email,
-        subject: `[PGX Admin] Live Activation Requested: ${merchantLabel} (${merchant.refId})`,
-        html: `<p>Partner <strong>${partnerLabel}</strong> requested Live Activation for merchant <strong>${merchantLabel}</strong> (Ref: <code>${merchant.refId}</code>, Email: ${merchant.businessEmail}).</p><p>Notes: ${merchant.liveActivationRequest?.notes || 'None'}</p>`,
-      }).catch(() => {})
-    }
+    const partnerLabel = req.admin?.resellerId || merchant.resellerId || 'Reseller'
+    const merchantLabel = merchant.legalName || merchant.fullName || 'Merchant'
+    const notesText = merchant.liveActivationRequest?.notes || 'None'
+    const escapeHtml = (val: string) =>
+      String(val || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+
+    void (async () => {
+      try {
+        const sysCfg = await SystemConfig.findOne().select('stripeRotator.alertEmail').lean().catch(() => null)
+        const alertInbox = String(sysCfg?.stripeRotator?.alertEmail || '').trim() || DEFAULT_BRIDGE_ALERT_EMAIL
+        const superAdminInbox = String(config.superAdmin?.email || '').trim()
+
+        const seen = new Set<string>()
+        const recipients: string[] = []
+        for (const candidate of [alertInbox, superAdminInbox]) {
+          if (!candidate) continue
+          const key = candidate.toLowerCase()
+          if (seen.has(key)) continue
+          seen.add(key)
+          recipients.push(candidate)
+        }
+
+        const subject = `[PGX Admin] Live Activation Requested: ${merchantLabel} (${merchant.refId})`
+        const html = `
+          <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;background:#040714;color:#e2e8f0;padding:24px 12px;">
+            <div style="max-width:600px;margin:0 auto;background:#070d24;border:1px solid rgba(0,240,255,0.28);border-radius:14px;padding:24px;">
+              <h2 style="margin:0 0 12px 0;color:#ffffff;">Live Activation Request</h2>
+              <p style="margin:0 0 14px 0;color:#cbd5e1;font-size:14px;line-height:1.6;">
+                Partner <strong>${escapeHtml(partnerLabel)}</strong> requested <strong>Go Live (Live Activation)</strong> for merchant <strong>${escapeHtml(merchantLabel)}</strong>.
+              </p>
+              <table style="width:100%;border-collapse:collapse;background:#040819;border:1px solid rgba(255,255,255,0.08);border-radius:8px;overflow:hidden;font-size:13px;">
+                <tr><td style="padding:8px 12px;color:#94a3b8;">Partner</td><td style="padding:8px 12px;color:#f8fafc;">${escapeHtml(partnerLabel)}</td></tr>
+                <tr><td style="padding:8px 12px;color:#94a3b8;">Merchant</td><td style="padding:8px 12px;color:#f8fafc;">${escapeHtml(merchantLabel)}</td></tr>
+                <tr><td style="padding:8px 12px;color:#94a3b8;">Ref ID</td><td style="padding:8px 12px;color:#f8fafc;">${escapeHtml(merchant.refId || '')}</td></tr>
+                <tr><td style="padding:8px 12px;color:#94a3b8;">Merchant Email</td><td style="padding:8px 12px;color:#f8fafc;">${escapeHtml(merchant.businessEmail || '')}</td></tr>
+                <tr><td style="padding:8px 12px;color:#94a3b8;">Notes</td><td style="padding:8px 12px;color:#f8fafc;">${escapeHtml(notesText)}</td></tr>
+              </table>
+              <p style="margin:16px 0 0 0;font-size:12px;color:#94a3b8;">
+                Review and approve this request in <strong>SuperAdmin &rarr; Underwriting Desk</strong>.
+              </p>
+            </div>
+          </div>
+        `
+        const text = [
+          'PGX GATEWAY — LIVE ACTIVATION REQUEST',
+          `Partner: ${partnerLabel}`,
+          `Merchant: ${merchantLabel}`,
+          `Ref ID: ${merchant.refId}`,
+          `Email: ${merchant.businessEmail}`,
+          `Notes: ${notesText}`,
+        ].join('\n')
+
+        const results = await Promise.all(
+          recipients.map(async (to) => {
+            const res = await sendEmail({ to, subject, html, text })
+            if (!res.success) {
+              console.warn(`[Live Activation Email] Failed to send to ${to}: ${res.error}`)
+            }
+            return res
+          })
+        )
+        const sentCount = results.filter((r) => r.success).length
+        console.log(`[Live Activation Email] Dispatched ${sentCount}/${recipients.length} email(s) for ${merchant.refId} (${partnerLabel})`)
+      } catch (err: any) {
+        console.warn(`[Live Activation Email] Error dispatching notification for ${merchant.refId}: ${err?.message || err}`)
+      }
+    })()
 
     return res.status(200).json({
       success: true,
