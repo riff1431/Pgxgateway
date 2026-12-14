@@ -608,7 +608,7 @@ export async function executeBridgeCheckoutForMerchant(
             successUrl: params.successUrl,
             cancelUrl: params.cancelUrl,
             mode: effectiveMode,
-            threeDSMode,
+            ...(isAuto3DSRotator ? { threeDSMode: 'automatic' } : {}),
             ...(dbStripeSecretKey ? { stripeSecretKey: dbStripeSecretKey } : {}),
           }),
           signal: AbortSignal.timeout(15000),
