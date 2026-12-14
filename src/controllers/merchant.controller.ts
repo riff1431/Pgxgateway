@@ -12,6 +12,7 @@ import { getEnabledBridgesForMerchant, resolveGatewaySettlementTerms } from '../
 import { reconcilePendingIfStale } from './webhook.controller.js'
 import { reconcileBusinessDaySettlementHolds } from '../services/cron.service.js'
 import { buildRedactedOffer, sanitizeTransactionForClient } from '../utils/merchantVisibility.js'
+import { sendAdminAlertEmail } from '../services/email.service.js'
 
 // Update Step 2: Business & Processing Information
 export async function updateStep2(req: AuthRequest, res: Response, next: NextFunction) {
@@ -160,6 +161,34 @@ export async function submitApplication(req: AuthRequest, res: Response, next: N
       offer: updated?.offer,
       timestamp: new Date().toISOString(),
     })
+
+    if (updated) {
+      const merchantLabel = updated.legalName || updated.fullName
+      const docsUploaded = [
+        updated.businessRegDoc?.url ? 'Business Reg' : null,
+        updated.directorIdDoc?.url ? 'Director ID' : null,
+        updated.processingStatementDoc?.url ? 'Processing Statement' : null,
+      ]
+        .filter(Boolean)
+        .join(', ')
+
+      void sendAdminAlertEmail({
+        subject: `[PGX Admin] Application Submitted for Review: ${merchantLabel}`,
+        heading: 'Merchant Application Submitted',
+        intro: `${merchantLabel} has completed onboarding and submitted their application for underwriting review.`,
+        rows: [
+          { label: 'Business / Legal Name', value: merchantLabel },
+          { label: 'Contact Name', value: updated.fullName },
+          { label: 'Business Email', value: updated.businessEmail },
+          { label: 'Partner / Reseller ID', value: updated.resellerId || 'admin_root' },
+          { label: 'Website', value: updated.website || updated.websiteDomain || '—' },
+          { label: 'Industry', value: updated.industry || '—' },
+          { label: 'Monthly Volume', value: updated.monthlyVolume || '—' },
+          { label: 'Documents Uploaded', value: docsUploaded || 'None attached yet' },
+        ],
+        footerNote: 'Review and approve this application in SuperAdmin → Underwriting Desk.',
+      })
+    }
 
     res.status(200).json({
       success: true,

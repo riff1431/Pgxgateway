@@ -6,7 +6,7 @@ import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Notification } from '../models/Notification.js'
 import { signToken } from '../utils/jwt.js'
 import { AuthRequest } from '../middleware/auth.middleware.js'
-import { sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service.js'
+import { sendAdminAlertEmail, sendPasswordResetEmail, sendWelcomeEmail } from '../services/email.service.js'
 import { sanitizeMerchantForClient } from '../utils/merchantVisibility.js'
 import {
   bridgeToConfigKey,
@@ -53,10 +53,11 @@ export async function register(req: Request, res: Response, next: NextFunction) 
       })
     }
 
-    const assignedResellerId =
-      resellerId && typeof resellerId === 'string' && resellerId.trim()
-        ? resellerId.trim()
-        : 'admin_root'
+    const sanitizedResellerId =
+      resellerId && typeof resellerId === 'string'
+        ? resellerId.replace(/\\+/g, '').trim()
+        : ''
+    const assignedResellerId = sanitizedResellerId || 'admin_root'
 
     const resellerDoc =
       assignedResellerId !== 'admin_root'
@@ -158,6 +159,21 @@ export async function register(req: Request, res: Response, next: NextFunction) 
     // Send welcome notification email asynchronously (do not block registration)
     sendWelcomeEmail(merchant.businessEmail, merchant.fullName, merchant.refId || 'PGX-PENDING').catch(err => {
       console.warn('[Auth] Welcome email delivery failed:', err?.message || err)
+    })
+
+    // Notify SuperAdmin / Register@pgxgateway.com of new merchant signup
+    void sendAdminAlertEmail({
+      subject: `[PGX Admin] New Merchant Registered: ${merchant.fullName} (${resellerBrandName})`,
+      heading: 'New Merchant Registration',
+      intro: `${merchant.fullName} has registered a new merchant account via ${resellerBrandName}.`,
+      rows: [
+        { label: 'Full Name', value: merchant.fullName },
+        { label: 'Business Email', value: merchant.businessEmail },
+        { label: 'Phone', value: merchant.phone || '—' },
+        { label: 'Partner / Reseller', value: `${resellerBrandName} (${assignedResellerId})` },
+        { label: 'Website', value: merchant.websiteDomain || merchant.website || '—' },
+      ],
+      footerNote: 'View this merchant in SuperAdmin → Underwriting Desk.',
     })
 
     res.status(201).json({

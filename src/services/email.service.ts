@@ -382,3 +382,78 @@ export async function sendManagementFollowUpEmail(params: {
   })
   return res.success
 }
+
+/**
+ * Dispatches an admin notification email to SystemConfig alertEmail (default Register@pgxgateway.com)
+ * and config.superAdmin.email (deduplicated). Never throws.
+ */
+export async function sendAdminAlertEmail(params: {
+  subject: string
+  heading: string
+  intro: string
+  rows: Array<{ label: string; value: string }>
+  footerNote?: string
+}): Promise<{ sent: number; total: number }> {
+  try {
+    const sysCfg = await SystemConfig.findOne()
+      .select('stripeRotator.alertEmail')
+      .lean()
+      .catch(() => null)
+    const alertInbox = String(sysCfg?.stripeRotator?.alertEmail || '').trim() || 'Register@pgxgateway.com'
+    const superAdminInbox = String(config.superAdmin?.email || '').trim()
+
+    const seen = new Set<string>()
+    const recipients: string[] = []
+    for (const candidate of [alertInbox, superAdminInbox]) {
+      if (!candidate) continue
+      const key = candidate.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      recipients.push(candidate)
+    }
+
+    const rowsHtml = params.rows
+      .map(
+        (r) =>
+          `<tr><td style="padding:8px 12px;color:#94a3b8;font-size:12px;font-weight:600;border-bottom:1px solid rgba(255,255,255,0.06);white-space:nowrap;">${escapeEmailHtml(r.label)}</td><td style="padding:8px 12px;color:#f8fafc;font-size:13px;border-bottom:1px solid rgba(255,255,255,0.06);word-break:break-word;">${escapeEmailHtml(r.value || '—')}</td></tr>`
+      )
+      .join('')
+
+    const bodyHtml = `
+      <h1>${escapeEmailHtml(params.heading)}</h1>
+      <p>${escapeEmailHtml(params.intro)}</p>
+      <table style="width:100%;border-collapse:collapse;background:#040819;border:1px solid rgba(255,255,255,0.08);border-radius:10px;overflow:hidden;margin:16px 0;">
+        ${rowsHtml}
+      </table>
+      ${params.footerNote ? `<p style="font-size:12px;color:#94a3b8;margin-top:16px;">${escapeEmailHtml(params.footerNote)}</p>` : ''}
+    `
+
+    const html = buildPgxEmailWrapper(params.subject, bodyHtml, 'PGX Gateway Admin Notifications')
+    const text = [
+      params.heading,
+      params.intro,
+      '',
+      ...params.rows.map((r) => `${r.label}: ${r.value || '-'}`),
+      params.footerNote ? `\n${params.footerNote}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+
+    const results = await Promise.all(
+      recipients.map(async (to) => {
+        const res = await sendEmail({ to, subject: params.subject, html, text })
+        if (!res.success) {
+          console.warn(`[Admin Alert Email] Failed to send "${params.subject}" to ${to}: ${res.error}`)
+        }
+        return res
+      })
+    )
+
+    const sent = results.filter((r) => r.success).length
+    console.log(`[Admin Alert Email] Dispatched ${sent}/${recipients.length} email(s) for "${params.subject}"`)
+    return { sent, total: recipients.length }
+  } catch (err: any) {
+    console.warn(`[Admin Alert Email] Error dispatching "${params.subject}": ${err?.message || err}`)
+    return { sent: 0, total: 0 }
+  }
+}
