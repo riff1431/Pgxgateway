@@ -3,7 +3,7 @@ import crypto from 'crypto'
 import type Stripe from 'stripe'
 import { config } from '../config/env.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
-import { SystemConfig, type BridgeProfile } from '../models/SystemConfig.js'
+import { SystemConfig, isStripeRotatorBridge, type BridgeProfile } from '../models/SystemConfig.js'
 import { Merchant } from '../models/Merchant.js'
 import { Invoice } from '../models/Invoice.js'
 import { PaymentLink } from '../models/PaymentLink.js'
@@ -657,6 +657,9 @@ function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: 
   if (bridgeProfile === 'rotator') {
     return { cloakedSku: 'B2B Intelligence Package', settlementChannel: 'pgx_stripe_rotator' }
   }
+  if (bridgeProfile === 'rotator_auto') {
+    return { cloakedSku: 'B2B Intelligence Package', settlementChannel: 'pgx_stripe_rotator_auto_3ds' }
+  }
   if (bridgeProfile === '1pay') {
     return { cloakedSku: 'Card-to-Crypto Checkout', settlementChannel: 'onepay_card_to_crypto' }
   }
@@ -875,11 +878,15 @@ export async function settleGatewayTransaction(
 
   const grossCents = Math.round(grossAmount * 100)
   const isUltimate = existingTxn?.bridgeProfile === 'ultimate'
-  const isRotator = existingTxn?.bridgeProfile === 'rotator' || detectedBridge === 'rotator'
+  const isRotator = isStripeRotatorBridge(existingTxn?.bridgeProfile) || isStripeRotatorBridge(detectedBridge)
+  const resolvedRotatorProfile: BridgeProfile =
+    existingTxn?.bridgeProfile === 'rotator_auto' || detectedBridge === 'rotator_auto'
+      ? 'rotator_auto'
+      : 'rotator'
   const activeBridgeProfile: BridgeProfile = isUltimate
     ? 'ultimate'
     : isRotator
-      ? 'rotator'
+      ? resolvedRotatorProfile
       : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
   const settledProcessor =
     settledProcessorId ||
@@ -1858,14 +1865,18 @@ export async function markTransactionFailed(params: {
 
   const resolvedReason = params.failureReason || 'Payment declined or blocked by Stripe'
   const resolvedCode = params.declineCode || 'payment_failed'
-  const preserveRotator = existingTxn?.bridgeProfile === 'rotator' || params.bridgeProfile === 'rotator'
+  const preserveRotator = isStripeRotatorBridge(existingTxn?.bridgeProfile) || isStripeRotatorBridge(params.bridgeProfile)
+  const resolvedRotatorProfile: BridgeProfile =
+    existingTxn?.bridgeProfile === 'rotator_auto' || params.bridgeProfile === 'rotator_auto'
+      ? 'rotator_auto'
+      : 'rotator'
   const activeBridgeProfile: BridgeProfile = preserveRotator
-    ? 'rotator'
+    ? resolvedRotatorProfile
     : params.bridgeProfile || existingTxn?.bridgeProfile || merchant?.assignedBridge || 'marketplace'
   const resolvedSettledProc =
     params.settledProcessorId ||
     (typeof existingTxn?.metadata?.routedBridge === 'string' ? existingTxn.metadata.routedBridge : undefined) ||
-    (params.bridgeProfile && params.bridgeProfile !== 'rotator' ? params.bridgeProfile : undefined)
+    (params.bridgeProfile && !isStripeRotatorBridge(params.bridgeProfile) ? params.bridgeProfile : undefined)
   const resolvedSettledProcLabel =
     params.settledProcessorLabel ||
     (typeof existingTxn?.metadata?.routedBridgeLabel === 'string'
@@ -2296,7 +2307,8 @@ export async function reconcilePendingTransactions(
       continue
     }
 
-    const isRotatorTxn = txn.bridgeProfile === 'rotator'
+    const isRotatorTxn = isStripeRotatorBridge(txn.bridgeProfile)
+    const rotatorProfileForTxn: BridgeProfile = txn.bridgeProfile === 'rotator_auto' ? 'rotator_auto' : 'rotator'
     const rotatorSubId = isRotatorTxn
       ? String(txn.metadata?.routedBridge || txn.metadata?.settledProcessor || '').trim().toLowerCase()
       : ''
@@ -2367,8 +2379,8 @@ export async function reconcilePendingTransactions(
           currency: data.currency || txn.currency || 'USD',
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          detectedBridge: isRotatorTxn ? 'rotator' : bridgeKey,
-          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || 'rotator') : bridgeKey,
+          detectedBridge: isRotatorTxn ? rotatorProfileForTxn : bridgeKey,
+          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || rotatorProfileForTxn) : bridgeKey,
           settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           metadata: { reconciled: true },
         })
@@ -2409,8 +2421,8 @@ export async function reconcilePendingTransactions(
           currency: txn.currency,
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          bridgeProfile: isRotatorTxn ? 'rotator' : bridgeKey,
-          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || 'rotator') : bridgeKey,
+          bridgeProfile: isRotatorTxn ? rotatorProfileForTxn : bridgeKey,
+          settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || rotatorProfileForTxn) : bridgeKey,
           settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           failureReason: data.failureReason || fallbackReason,
           declineCode: data.declineCode || fallbackCode,

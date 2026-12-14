@@ -6,7 +6,7 @@ import { Merchant, type IMerchant } from '../models/Merchant.js'
 import { ResellerConfig } from '../models/ResellerConfig.js'
 import { Transaction } from '../models/Transaction.js'
 import { Lead } from '../models/Lead.js'
-import { SystemConfig, VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
+import { SystemConfig, VALID_BRIDGE_PROFILES, isStripeRotatorBridge, type BridgeProfile } from '../models/SystemConfig.js'
 import { createOnePayPayment } from '../services/onepay.service.js'
 import {
   createPayEasyCashAppPayment,
@@ -536,7 +536,13 @@ export async function executeBridgeCheckoutForMerchant(
     }
 
     checkoutUrl = `${resolvedFrontendOrigin.replace(/\/+$/, '')}/checkout/cashapp/${encodeURIComponent(paymentRef)}`
-  } else if (assignedBridgeKey === 'rotator') {
+  } else if (isStripeRotatorBridge(assignedBridgeKey)) {
+    const isAuto3DSRotator = assignedBridgeKey === 'rotator_auto'
+    const threeDSMode: 'any' | 'automatic' = isAuto3DSRotator ? 'automatic' : 'any'
+    const rotatorTag = isAuto3DSRotator ? 'Rotator#10-Auto3DS' : 'Rotator#8'
+    const rotatorLabel = isAuto3DSRotator
+      ? 'PGX Stripe Rotator Auto 3DS (Bridge #10)'
+      : 'PGX Stripe Rotator (Bridge #8)'
     const { enabled: rotatorEnabled, targets } = await getOrderedRotatorTargetsForCheckout()
     if (!rotatorEnabled) {
       return {
@@ -544,7 +550,7 @@ export async function executeBridgeCheckoutForMerchant(
         status: 503,
         body: {
           success: false,
-          message: 'PGX Stripe Rotator (Bridge #8) is currently disabled in Platform Settings.',
+          message: `${rotatorLabel} is currently disabled in Platform Settings.`,
         },
       }
     }
@@ -554,7 +560,7 @@ export async function executeBridgeCheckoutForMerchant(
         status: 503,
         body: {
           success: false,
-          message: 'No active Stripe bridges are configured in the Bridge #8 rotation pool.',
+          message: `No active Stripe bridges are configured in the ${rotatorLabel} pool.`,
         },
       }
     }
@@ -582,7 +588,7 @@ export async function executeBridgeCheckoutForMerchant(
 
       try {
         console.log(
-          `[Checkout:Rotator#8] Attempt ${attemptedIds.length}/${targets.length} via ${target.shortLabel} [${target.domain}]: ${bridgeEndpoint} for merchant ${merchant.refId}`
+          `[Checkout:${rotatorTag}] Attempt ${attemptedIds.length}/${targets.length} via ${target.shortLabel} [${target.domain}] (3DS=${threeDSMode}): ${bridgeEndpoint} for merchant ${merchant.refId}`
         )
 
         const bridgeRes = await fetch(bridgeEndpoint, {
@@ -602,6 +608,7 @@ export async function executeBridgeCheckoutForMerchant(
             successUrl: params.successUrl,
             cancelUrl: params.cancelUrl,
             mode: effectiveMode,
+            threeDSMode,
             ...(dbStripeSecretKey ? { stripeSecretKey: dbStripeSecretKey } : {}),
           }),
           signal: AbortSignal.timeout(15000),
@@ -610,7 +617,7 @@ export async function executeBridgeCheckoutForMerchant(
         if (!bridgeRes.ok) {
           const errText = await bridgeRes.text()
           console.warn(
-            `[Checkout:Rotator#8] Bridge ${target.id} failed (${bridgeRes.status}): ${errText}`
+            `[Checkout:${rotatorTag}] Bridge ${target.id} failed (${bridgeRes.status}): ${errText}`
           )
           const detail = `HTTP ${bridgeRes.status}: ${errText || bridgeRes.statusText}`
           failureDetails.push(`${target.shortLabel}: ${detail}`)
@@ -646,7 +653,7 @@ export async function executeBridgeCheckoutForMerchant(
         break
       } catch (bridgeErr: any) {
         console.warn(
-          `[Checkout:Rotator#8] Failed to reach ${target.id} [${target.domain}]: ${bridgeErr.message}`
+          `[Checkout:${rotatorTag}] Failed to reach ${target.id} [${target.domain}]: ${bridgeErr.message}`
         )
         const detail = bridgeErr.message || 'Connection failed'
         failureDetails.push(`${target.shortLabel}: ${detail}`)
@@ -682,13 +689,14 @@ export async function executeBridgeCheckoutForMerchant(
         status: 502,
         body: {
           success: false,
-          message: `All active Stripe bridges in Bridge #8 rotation pool failed (${failureDetails.join(' | ')})`,
+          message: `All active Stripe bridges in ${rotatorLabel} pool failed (${failureDetails.join(' | ')})`,
         },
       }
     }
 
     extraTxnMeta = {
-      processor: 'rotator',
+      processor: assignedBridgeKey,
+      threeDSMode,
       routedBridge: routedTarget.id,
       routedBridgeLabel: routedTarget.shortLabel,
       routedBridgeDomain: routedTarget.domain,

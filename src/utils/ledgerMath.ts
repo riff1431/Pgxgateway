@@ -369,7 +369,7 @@ function resolveTxnBridgeDisplay(
     return { bridgeCode: 'legacy_ecom_1', bridgeLabel: 'Early E-Com / Bridge #1' }
   }
 
-  if (rawBp === 'rotator') {
+  if (rawBp === 'rotator' || rawBp === 'rotator_auto') {
     const sub = settled || routed
     const subLabel =
       sub === 'leads'
@@ -379,6 +379,12 @@ function resolveTxnBridgeDisplay(
           : sub === 'marketplace'
             ? 'Market #1'
             : routedLabel || (sub ? sub : 'Pool')
+    if (rawBp === 'rotator_auto') {
+      return {
+        bridgeCode: sub ? `rotator_auto_${sub}` : 'rotator_auto',
+        bridgeLabel: `Rotator #10 Auto 3DS → ${subLabel}`,
+      }
+    }
     return { bridgeCode: sub ? `rotator_${sub}` : 'rotator', bridgeLabel: `Rotator #8 → ${subLabel}` }
   }
 

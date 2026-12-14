@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import {
   SystemConfig,
   ISystemConfig,
+  isStripeRotatorBridge,
   type BridgeProfile,
   type IEcomBridgeStripeCredentials,
   type IWalletBridgeConfig,
@@ -63,7 +64,7 @@ function resolveSetupBridgeCandidates(merchant: { assignedBridge?: BridgeProfile
 
   const orderedKeys: EcomBridgeKey[] = []
   if (isEcomKey(envPreferred)) orderedKeys.push(envPreferred)
-  if (merchant.assignedBridge === 'rotator') {
+  if (isStripeRotatorBridge(merchant.assignedBridge)) {
     for (const k of ['leads', 'zenvora'] as const) {
       if (!orderedKeys.includes(k)) orderedKeys.push(k)
     }

@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'payeasy'
+export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'rotator_auto' | 'payeasy'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
@@ -13,8 +13,13 @@ export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'ultimate',
   'zenvora',
   'rotator',
+  'rotator_auto',
   'payeasy',
 ] as const
+
+export function isStripeRotatorBridge(bridge?: string | null): bridge is 'rotator' | 'rotator_auto' {
+  return bridge === 'rotator' || bridge === 'rotator_auto'
+}
 
 export interface IPayEasyConfig {
   enabled: boolean
