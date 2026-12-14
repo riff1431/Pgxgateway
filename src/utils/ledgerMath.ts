@@ -403,6 +403,7 @@ function resolveTxnBridgeDisplay(
   const labelMap: Record<string, string> = {
     marketplace: 'PGX MarketPlace (Bridge #1)',
     leads: 'PGX Leads (Bridge #2)',
+    leads_auto: 'PGX Leads Auto 3DS (Bridge #11)',
     '1pay': '1pay.cx (Bridge #3)',
     paygate: 'PayGate.to (Bridge #4)',
     card2crypto: 'Card2Crypto (Bridge #5)',

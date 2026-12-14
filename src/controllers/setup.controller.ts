@@ -68,6 +68,8 @@ function resolveSetupBridgeCandidates(merchant: { assignedBridge?: BridgeProfile
     for (const k of ['leads', 'zenvora'] as const) {
       if (!orderedKeys.includes(k)) orderedKeys.push(k)
     }
+  } else if (merchant.assignedBridge === 'leads_auto') {
+    if (!orderedKeys.includes('leads')) orderedKeys.push('leads')
   } else if (isEcomKey(merchant.assignedBridge) && !orderedKeys.includes(merchant.assignedBridge)) {
     orderedKeys.push(merchant.assignedBridge)
   }

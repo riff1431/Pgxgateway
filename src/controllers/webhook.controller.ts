@@ -654,6 +654,9 @@ function resolveBridgePresentation(bridgeProfile: BridgeProfile): { cloakedSku: 
   if (bridgeProfile === 'leads') {
     return { cloakedSku: 'B2B Leads Package', settlementChannel: 'pgx_leads_ecom' }
   }
+  if (bridgeProfile === 'leads_auto') {
+    return { cloakedSku: 'B2B Leads Package', settlementChannel: 'pgx_leads_ecom_auto_3ds' }
+  }
   if (bridgeProfile === 'rotator') {
     return { cloakedSku: 'B2B Intelligence Package', settlementChannel: 'pgx_stripe_rotator' }
   }
@@ -879,6 +882,7 @@ export async function settleGatewayTransaction(
   const grossCents = Math.round(grossAmount * 100)
   const isUltimate = existingTxn?.bridgeProfile === 'ultimate'
   const isRotator = isStripeRotatorBridge(existingTxn?.bridgeProfile) || isStripeRotatorBridge(detectedBridge)
+  const isLeadsAuto = existingTxn?.bridgeProfile === 'leads_auto' || detectedBridge === 'leads_auto'
   const resolvedRotatorProfile: BridgeProfile =
     existingTxn?.bridgeProfile === 'rotator_auto' || detectedBridge === 'rotator_auto'
       ? 'rotator_auto'
@@ -887,7 +891,9 @@ export async function settleGatewayTransaction(
     ? 'ultimate'
     : isRotator
       ? resolvedRotatorProfile
-      : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
+      : isLeadsAuto
+        ? 'leads_auto'
+        : detectedBridge || (existingTxn?.bridgeProfile as BridgeProfile | undefined) || merchant.assignedBridge || 'marketplace'
   const settledProcessor =
     settledProcessorId ||
     (isRotator ? String(existingTxn?.metadata?.routedBridge || '') : '') ||
@@ -1866,13 +1872,16 @@ export async function markTransactionFailed(params: {
   const resolvedReason = params.failureReason || 'Payment declined or blocked by Stripe'
   const resolvedCode = params.declineCode || 'payment_failed'
   const preserveRotator = isStripeRotatorBridge(existingTxn?.bridgeProfile) || isStripeRotatorBridge(params.bridgeProfile)
+  const preserveLeadsAuto = existingTxn?.bridgeProfile === 'leads_auto' || params.bridgeProfile === 'leads_auto'
   const resolvedRotatorProfile: BridgeProfile =
     existingTxn?.bridgeProfile === 'rotator_auto' || params.bridgeProfile === 'rotator_auto'
       ? 'rotator_auto'
       : 'rotator'
   const activeBridgeProfile: BridgeProfile = preserveRotator
     ? resolvedRotatorProfile
-    : params.bridgeProfile || existingTxn?.bridgeProfile || merchant?.assignedBridge || 'marketplace'
+    : preserveLeadsAuto
+      ? 'leads_auto'
+      : params.bridgeProfile || existingTxn?.bridgeProfile || merchant?.assignedBridge || 'marketplace'
   const resolvedSettledProc =
     params.settledProcessorId ||
     (typeof existingTxn?.metadata?.routedBridge === 'string' ? existingTxn.metadata.routedBridge : undefined) ||
@@ -2316,10 +2325,11 @@ export async function reconcilePendingTransactions(
       ? findRotatorBridgeTargetById(rotatorSubId, sysCfgForReconcile)
       : null
 
+    const isLeadsAutoTxn = txn.bridgeProfile === 'leads_auto'
     const bridgeKey =
       txn.bridgeProfile === 'zenvora'
         ? 'zenvora'
-        : txn.bridgeProfile === 'leads'
+        : txn.bridgeProfile === 'leads' || isLeadsAutoTxn
           ? 'leads'
           : 'marketplace'
     const bridgeCfg = config.bridges?.[bridgeKey] || config.ecomBridge
@@ -2379,7 +2389,7 @@ export async function reconcilePendingTransactions(
           currency: data.currency || txn.currency || 'USD',
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          detectedBridge: isRotatorTxn ? rotatorProfileForTxn : bridgeKey,
+          detectedBridge: isRotatorTxn ? rotatorProfileForTxn : isLeadsAutoTxn ? 'leads_auto' : bridgeKey,
           settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || rotatorProfileForTxn) : bridgeKey,
           settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           metadata: { reconciled: true },
@@ -2421,7 +2431,7 @@ export async function reconcilePendingTransactions(
           currency: txn.currency,
           customerEmail: data.customerEmail || txn.customerEmail,
           customerName: data.customerName || txn.customerName,
-          bridgeProfile: isRotatorTxn ? rotatorProfileForTxn : bridgeKey,
+          bridgeProfile: isRotatorTxn ? rotatorProfileForTxn : isLeadsAutoTxn ? 'leads_auto' : bridgeKey,
           settledProcessorId: isRotatorTxn ? (rotatorTarget?.id || rotatorSubId || rotatorProfileForTxn) : bridgeKey,
           settledProcessorLabel: isRotatorTxn ? rotatorTarget?.shortLabel : undefined,
           failureReason: data.failureReason || fallbackReason,

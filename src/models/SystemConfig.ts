@@ -1,12 +1,13 @@
 import mongoose, { Document, Schema } from 'mongoose'
 
-export type BridgeProfile = 'marketplace' | 'leads' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'rotator_auto' | 'payeasy'
+export type BridgeProfile = 'marketplace' | 'leads' | 'leads_auto' | '1pay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'rotator_auto' | 'payeasy'
 
 export type WalletBridgeProviderId = 'paygate' | 'card2crypto'
 
 export const VALID_BRIDGE_PROFILES: readonly BridgeProfile[] = [
   'marketplace',
   'leads',
+  'leads_auto',
   '1pay',
   'paygate',
   'card2crypto',

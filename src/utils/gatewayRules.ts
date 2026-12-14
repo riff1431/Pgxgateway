@@ -2,7 +2,7 @@ import type { IMerchant, IMerchantGatewayConfigs, IMerchantGatewayRule } from '.
 import type { IResellerConfig } from '../models/ResellerConfig.js'
 import { VALID_BRIDGE_PROFILES, type BridgeProfile } from '../models/SystemConfig.js'
 
-export type GatewayConfigKey = 'marketplace' | 'leads' | 'onepay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'rotator_auto' | 'payeasy'
+export type GatewayConfigKey = 'marketplace' | 'leads' | 'leads_auto' | 'onepay' | 'paygate' | 'card2crypto' | 'ultimate' | 'zenvora' | 'rotator' | 'rotator_auto' | 'payeasy'
 
 export interface PublicGatewayOption {
   id: BridgeProfile
@@ -26,6 +26,10 @@ const DEFAULT_GATEWAY_PRESENTATION: Record<BridgeProfile, { label: string; descr
     description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
   },
   leads: {
+    label: 'Credit / Debit Card',
+    description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
+  },
+  leads_auto: {
     label: 'Credit / Debit Card',
     description: 'Instant Visa, Mastercard, Apple Pay & Google Pay',
   },

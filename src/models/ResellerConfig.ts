@@ -115,7 +115,7 @@ const ResellerConfigSchema = new Schema<IResellerConfig>(
     payoutTerms: { type: String, default: 'Weekly Wire / Crypto Transfer' },
     defaultBridge: {
       type: String,
-      enum: ['marketplace', 'leads', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator', 'rotator_auto', 'payeasy'],
+      enum: ['marketplace', 'leads', 'leads_auto', '1pay', 'paygate', 'card2crypto', 'ultimate', 'zenvora', 'rotator', 'rotator_auto', 'payeasy'],
       default: 'marketplace',
     },
     domains: {

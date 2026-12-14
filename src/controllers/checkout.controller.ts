@@ -706,21 +706,23 @@ export async function executeBridgeCheckoutForMerchant(
       rotatorFailoverUsed: attemptedIds.length > 1,
     }
   } else {
+    const isLeadsAuto = assignedBridgeKey === 'leads_auto'
+    const upstreamBridgeKey: BridgeProfile = isLeadsAuto ? 'leads' : assignedBridgeKey
     const ecomBridges = config.bridges as Partial<
       Record<BridgeProfile, { id: BridgeProfile; name: string; domain: string; url: string; secret: string; enabled: boolean }>
     >
-    const activeBridge = ecomBridges?.[assignedBridgeKey] || {
-      id: assignedBridgeKey,
+    const activeBridge = ecomBridges?.[upstreamBridgeKey] || {
+      id: upstreamBridgeKey,
       name:
-        assignedBridgeKey === 'zenvora'
+        upstreamBridgeKey === 'zenvora'
           ? 'Zenvora Digital'
-          : assignedBridgeKey === 'leads'
+          : upstreamBridgeKey === 'leads'
             ? 'PGX Leads'
             : 'PGX MarketPlace',
       domain:
-        assignedBridgeKey === 'zenvora'
+        upstreamBridgeKey === 'zenvora'
           ? 'zenvoradigital.shop'
-          : assignedBridgeKey === 'leads'
+          : upstreamBridgeKey === 'leads'
             ? 'pgxleads.shop'
             : 'pgxmarketplace.shop',
       url: config.ecomBridge.url,
@@ -741,9 +743,9 @@ export async function executeBridgeCheckoutForMerchant(
 
     try {
       let dbStripeSecretKey: string | undefined
-      if (assignedBridgeKey === 'marketplace' || assignedBridgeKey === 'leads' || assignedBridgeKey === 'zenvora') {
+      if (upstreamBridgeKey === 'marketplace' || upstreamBridgeKey === 'leads' || upstreamBridgeKey === 'zenvora') {
         const sysCfg = await SystemConfig.findOne().select('ecomBridges').lean()
-        const bridgeStripe = sysCfg?.ecomBridges?.[assignedBridgeKey]
+        const bridgeStripe = sysCfg?.ecomBridges?.[upstreamBridgeKey]
         const candidateKey =
           effectiveMode === 'test' ? bridgeStripe?.testSecretKey : bridgeStripe?.liveSecretKey
         if (typeof candidateKey === 'string' && candidateKey.trim()) {
@@ -753,7 +755,7 @@ export async function executeBridgeCheckoutForMerchant(
 
       const bridgeEndpoint = `${activeBridge.url.replace(/\/+$/, '')}/api/gateway-bridge/initiate`
       console.log(
-        `[Checkout] Routing payment through ${activeBridge.name} [${activeBridge.domain}]: ${bridgeEndpoint} for merchant ${merchant.refId}`
+        `[Checkout] Routing payment through ${activeBridge.name} [${activeBridge.domain}]${isLeadsAuto ? ' (Bridge#11 Auto 3DS)' : ''}: ${bridgeEndpoint} for merchant ${merchant.refId}`
       )
 
       const bridgeRes = await fetch(bridgeEndpoint, {
@@ -773,6 +775,7 @@ export async function executeBridgeCheckoutForMerchant(
           successUrl: params.successUrl,
           cancelUrl: params.cancelUrl,
           mode: effectiveMode,
+          ...(isLeadsAuto ? { threeDSMode: 'automatic' } : {}),
           ...(dbStripeSecretKey ? { stripeSecretKey: dbStripeSecretKey } : {}),
         }),
       })
@@ -802,6 +805,16 @@ export async function executeBridgeCheckoutForMerchant(
       const bridgeData = (await bridgeRes.json()) as any
       checkoutUrl = bridgeData.checkoutUrl || bridgeData.data?.checkoutUrl
       rawSessionId = bridgeData.sessionId || bridgeData.data?.sessionId
+      if (isLeadsAuto) {
+        extraTxnMeta = {
+          processor: 'leads_auto',
+          threeDSMode: 'automatic',
+          routedBridge: 'leads',
+          routedBridgeLabel: 'PGX Leads #2',
+          settledProcessor: 'leads',
+          settledProcessorLabel: 'PGX Leads #2',
+        }
+      }
       void notifyStripeBridgeHealthy(String(activeBridge.id), activeBridge.name, activeBridge.domain)
     } catch (bridgeErr: any) {
       console.error(`[Checkout] Failed to reach E-Commerce Bridge: ${bridgeErr.message}`)
