@@ -1151,25 +1151,28 @@ export async function getCheckoutSessionStatus(req: Request, res: Response, next
     const digitsOnly = rawId.replace(/\D/g, '')
     const cleanNum = digitsOnly.length >= 4 ? digitsOnly.slice(-4) : digitsOnly
 
-    const queryConditions: any[] = [
-      { paymentRef: rawId },
-      { stripeSessionId: rawId },
-      { transactionId: rawId },
-      { orderId: rawId },
-      { 'metadata.paymentRef': rawId },
-      { 'metadata.rawOrderId': rawId },
-    ]
+    // 1. Prioritize exact match on paymentRef, stripeSessionId, transactionId, or orderId (newest first)
+    let txn = await Transaction.findOne({
+      $or: [
+        { paymentRef: rawId },
+        { stripeSessionId: rawId },
+        { transactionId: rawId },
+        { orderId: rawId },
+        { 'metadata.paymentRef': rawId },
+        { 'metadata.rawOrderId': rawId },
+      ],
+    }).sort({ createdAt: -1 })
 
-    if (cleanNum) {
-      queryConditions.push(
-        { paymentRef: `pgx_${cleanNum}` },
-        { orderId: `ORD-${cleanNum}` },
-        { orderId: cleanNum },
-        { transactionId: new RegExp(`_${cleanNum}_`, 'i') }
-      )
+    // 2. Normalized numeric fallback only if exact match did not hit (never match arbitrary _XXXX_ inside unrelated transactionIds)
+    if (!txn && cleanNum) {
+      txn = await Transaction.findOne({
+        $or: [
+          { paymentRef: `pgx_${cleanNum}` },
+          { orderId: `ORD-${cleanNum}` },
+          { orderId: cleanNum },
+        ],
+      }).sort({ createdAt: -1 })
     }
-
-    const txn = await Transaction.findOne({ $or: queryConditions })
 
     if (!txn) {
       return res.status(200).json({
