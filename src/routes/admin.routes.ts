@@ -9,6 +9,7 @@ import {
   requestMerchantLiveActivation,
   rejectMerchantLiveActivation,
   submitMonthlyCryptoPayment,
+  toggleMerchantSuspension,
   deleteMerchantApplication,
   getAdminStats,
   getSystemConfig,
@@ -77,6 +78,7 @@ router.post('/applications/:id/convert-live', convertMerchantToLive)
 router.post('/applications/:id/request-live', requestMerchantLiveActivation)
 router.post('/applications/:id/pay-monthly', submitMonthlyCryptoPayment)
 router.post('/applications/:id/reject-live', superAdminOnly, rejectMerchantLiveActivation)
+router.patch('/applications/:id/suspend', superAdminOnly, toggleMerchantSuspension)
 router.delete('/applications/:id', deleteMerchantApplication)
 
 // Multi-Tenant Reseller & Stripe Gateway Settings

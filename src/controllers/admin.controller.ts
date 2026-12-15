@@ -723,6 +723,14 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
         labels.push('Offer Available')
       }
     } else if (status === 'rejected') {
+      merchant.accountMode = 'suspended'
+      if (merchant.trial?.isActive || merchant.trial?.status === 'active') {
+        merchant.trial = {
+          ...merchant.trial,
+          isActive: false,
+          status: 'expired',
+        }
+      }
       notifTitle = 'Application Update'
       notifContent =
         notes ||
@@ -1231,6 +1239,100 @@ export async function rejectMerchantLiveActivation(req: AdminRequest, res: Respo
     return res.status(200).json({
       success: true,
       message: 'Live activation request declined.',
+      data: merchant,
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Disable / Suspend or Re-enable a Merchant Account (Super Admin Only)
+export async function toggleMerchantSuspension(req: AdminRequest, res: Response, next: NextFunction) {
+  try {
+    const { id } = req.params
+    const { suspend, reason } = req.body as { suspend?: boolean; reason?: string }
+
+    if (typeof suspend !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide boolean "suspend" (true to disable, false to re-enable).',
+      })
+    }
+
+    const merchant = await Merchant.findById(id)
+    if (!merchant) {
+      return res.status(404).json({
+        success: false,
+        message: 'Merchant application not found.',
+      })
+    }
+
+    const cleanReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim()
+        : 'Disabled by platform administrator.'
+
+    if (suspend) {
+      merchant.accountMode = 'suspended'
+      if (merchant.trial?.isActive || merchant.trial?.status === 'active') {
+        merchant.trial = {
+          ...merchant.trial,
+          isActive: false,
+          status: 'expired',
+        }
+      }
+    } else {
+      merchant.accountMode = merchant.liveActivatedAt ? 'live' : 'trial'
+      if (merchant.applicationStatus === 'rejected') {
+        merchant.applicationStatus = 'approved'
+      }
+    }
+
+    await merchant.save()
+
+    const notification = await Notification.create({
+      merchantId: merchant._id,
+      senderRole: 'system',
+      senderName: 'PGX Underwriting Team',
+      title: suspend ? 'Account Suspended / Disabled' : 'Account Re-enabled',
+      content: suspend
+        ? cleanReason
+        : 'Your merchant processing access has been re-enabled by platform administration.',
+      type: 'compliance',
+      priority: 'high',
+      labels: [suspend ? 'Suspended' : 'Active'],
+      isRead: false,
+    })
+
+    const unreadCount = await Notification.countDocuments({
+      merchantId: merchant._id,
+      isRead: false,
+    })
+
+    emitToMerchant(String(merchant._id), WS_EVENTS.APPLICATION_UPDATED, {
+      applicationStatus: merchant.applicationStatus,
+      accountMode: merchant.accountMode,
+      trial: merchant.trial,
+      refId: merchant.refId,
+      timestamp: new Date().toISOString(),
+    })
+    emitToMerchant(String(merchant._id), WS_EVENTS.NEW_NOTIFICATION, {
+      notification,
+      unreadCount,
+    })
+    emitToAdmins(WS_EVENTS.APPLICATION_UPDATED, {
+      merchantId: String(merchant._id),
+      refId: merchant.refId,
+      applicationStatus: merchant.applicationStatus,
+      accountMode: merchant.accountMode,
+      timestamp: new Date().toISOString(),
+    })
+
+    return res.status(200).json({
+      success: true,
+      message: suspend
+        ? `Merchant ${merchant.legalName || merchant.fullName} disabled successfully.`
+        : `Merchant ${merchant.legalName || merchant.fullName} re-enabled successfully.`,
       data: merchant,
     })
   } catch (error) {

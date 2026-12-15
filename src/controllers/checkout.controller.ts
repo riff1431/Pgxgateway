@@ -132,6 +132,18 @@ export async function executeBridgeCheckoutForMerchant(
     }
   }
 
+  if (merchant.applicationStatus === 'rejected') {
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        success: false,
+        code: 'ACCOUNT_DISABLED',
+        message: 'This merchant account has been disabled or declined. Please contact underwriting support.',
+      },
+    }
+  }
+
   if (
     merchant.accountMode === 'suspended' ||
     (!config.pauseMonthlyMaintenance && !isWaivedSub && subStatus === 'suspended')
