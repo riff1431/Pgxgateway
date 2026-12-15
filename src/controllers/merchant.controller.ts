@@ -738,6 +738,35 @@ export async function updateWebhookUrl(req: AuthRequest, res: Response, next: Ne
         : 'Payment webhook URL cleared.',
       data: {
         webhookUrl: merchant.webhookUrl || '',
+        webhookSecret: merchant.webhookSecret || '',
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+}
+
+// Generate or Rotate Merchant Webhook Signing Secret
+export async function rotateWebhookSecret(req: AuthRequest, res: Response, next: NextFunction) {
+  try {
+    const merchantId = req.user?._id
+    if (!merchantId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' })
+    }
+
+    const merchant = await Merchant.findById(merchantId)
+    if (!merchant) {
+      return res.status(404).json({ success: false, message: 'Merchant not found.' })
+    }
+
+    merchant.webhookSecret = crypto.randomBytes(24).toString('hex')
+    await merchant.save()
+
+    return res.status(200).json({
+      success: true,
+      message: 'Webhook signing secret generated successfully.',
+      data: {
+        webhookSecret: merchant.webhookSecret,
       },
     })
   } catch (error) {

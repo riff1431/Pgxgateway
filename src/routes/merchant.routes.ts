@@ -12,6 +12,7 @@ import {
   getMerchantTransactions,
   updatePayoutSettings,
   updateWebhookUrl,
+  rotateWebhookSecret,
   submitMonthlyMaintenancePayment,
 } from '../controllers/merchant.controller.js'
 import { protect } from '../middleware/auth.middleware.js'
@@ -43,6 +44,7 @@ router.get('/transactions', protect, getMerchantTransactions)
 router.put('/payout-settings', protect, updatePayoutSettings)
 router.put('/webhook', protect, updateWebhookUrl)
 router.patch('/webhook', protect, updateWebhookUrl)
+router.post('/webhook/rotate', protect, rotateWebhookSecret)
 router.post(
   '/monthly-maintenance/pay',
   protect,
