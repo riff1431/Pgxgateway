@@ -523,6 +523,8 @@ export async function reviewApplication(req: AdminRequest, res: Response, next: 
           }
         }
       }
+    } else if (status === 'rejected') {
+      merchant.accountMode = 'suspended'
     }
 
     const isPlatformRoot =
