@@ -65,7 +65,7 @@ export const config = {
       domain: 'zenvoradigital.shop',
       url: process.env.ECOM_BRIDGE_7_URL || process.env.ECOM_BRIDGE_ZENVORA_URL || 'https://zenvoradigital.shop',
       secret: process.env.GATEWAY_BRIDGE_7_SECRET || process.env.GATEWAY_BRIDGE_ZENVORA_SECRET || '',
-      enabled: process.env.ENABLE_BRIDGE_7 !== 'false' && process.env.ENABLE_BRIDGE_ZENVORA !== 'false',
+      enabled: process.env.ENABLE_BRIDGE_7 === 'true' && process.env.ENABLE_BRIDGE_ZENVORA === 'true',
     },
   },
   resellerArxo: {

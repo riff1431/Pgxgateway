@@ -193,10 +193,11 @@ function getNormalizedBuiltInWeights(raw?: Record<string, number>): Record<Built
 }
 
 function getNormalizedEnabledBuiltIns(raw?: string[]): BuiltInStripeBridgeId[] {
-  if (!Array.isArray(raw)) return ['leads', 'zenvora']
+  if (!Array.isArray(raw)) return ['leads']
   const out: BuiltInStripeBridgeId[] = []
   for (const item of raw) {
     const id = String(item || '').trim().toLowerCase()
+    if (id === 'zenvora' && !config.bridges.zenvora.enabled) continue
     if (isBuiltInStripeBridgeId(id) && !out.includes(id)) {
       out.push(id)
     }
@@ -266,7 +267,7 @@ export function resolveRotatorPool(
   const rot = sysCfg?.stripeRotator
   const enabled = rot?.enabled ?? true
   const failoverEnabled = rot?.failoverEnabled ?? true
-  const enabledBuiltIns = rot ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges) : (['leads', 'zenvora'] as BuiltInStripeBridgeId[])
+  const enabledBuiltIns = rot ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges) : (['leads'] as BuiltInStripeBridgeId[])
   const weights = getNormalizedBuiltInWeights(rot?.builtInWeights)
 
   const pool: RotatorTargetBridge[] = []
@@ -550,7 +551,7 @@ export function serializeStripeRotatorSettings(
   const failoverEnabled = rot?.failoverEnabled ?? true
   const enabledBuiltInBridges = rot
     ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges)
-    : (['leads', 'zenvora'] as BuiltInStripeBridgeId[])
+    : (['leads'] as BuiltInStripeBridgeId[])
   const builtInWeights = getNormalizedBuiltInWeights(rot?.builtInWeights)
 
   const builtInStatus = {} as SerializedStripeRotatorSettings['builtInStatus']
@@ -631,7 +632,7 @@ export function applyStripeRotatorSettingsUpdate(
   const curFailover = existing?.failoverEnabled ?? true
   const curBuiltIns = existing
     ? getNormalizedEnabledBuiltIns(existing.enabledBuiltInBridges)
-    : (['leads', 'zenvora'] as BuiltInStripeBridgeId[])
+    : (['leads'] as BuiltInStripeBridgeId[])
   const curWeights = getNormalizedBuiltInWeights(existing?.builtInWeights)
   const curCustom = Array.isArray(existing?.customBridges) ? existing.customBridges : []
   const existingById = new Map(curCustom.map((c) => [c.id.toLowerCase(), c]))

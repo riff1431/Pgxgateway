@@ -276,7 +276,7 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
     stripeRotator: {
       enabled: { type: Boolean, default: true },
       failoverEnabled: { type: Boolean, default: true },
-      enabledBuiltInBridges: { type: [String], default: ['leads', 'zenvora'] },
+      enabledBuiltInBridges: { type: [String], default: ['leads'] },
       builtInWeights: {
         type: Schema.Types.Mixed,
         default: { marketplace: 1, leads: 1, zenvora: 1 },
