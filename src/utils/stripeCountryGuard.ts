@@ -186,6 +186,30 @@ function readGeoHeader(headers?: Record<string, string | string[] | undefined>):
   return undefined
 }
 
+export function extractFirstPublicIp(
+  headers?: Record<string, string | string[] | undefined>,
+  fallbackIp?: string | null
+): string | undefined {
+  const candidates: string[] = []
+  if (headers) {
+    for (const hKey of ['cf-connecting-ip', 'true-client-ip', 'x-forwarded-for', 'x-real-ip']) {
+      const rawVal = headers[hKey]
+      const strVal = Array.isArray(rawVal) ? rawVal.join(',') : rawVal || ''
+      for (const part of strVal.split(',')) {
+        const cleaned = part.trim().replace(/^::ffff:/i, '')
+        if (cleaned) candidates.push(cleaned)
+      }
+    }
+  }
+  if (fallbackIp) {
+    for (const part of String(fallbackIp).split(',')) {
+      const cleaned = part.trim().replace(/^::ffff:/i, '')
+      if (cleaned) candidates.push(cleaned)
+    }
+  }
+  return candidates.find((ip) => !isPrivateOrLocalIp(ip))
+}
+
 export function resolveCountryFromHeadersOrIp(
   headers?: Record<string, string | string[] | undefined>,
   rawIp?: string | null
@@ -193,7 +217,7 @@ export function resolveCountryFromHeadersOrIp(
   const fromHeader = readGeoHeader(headers)
   if (fromHeader) return fromHeader
 
-  const publicIp = normalizePublicIp(rawIp)
+  const publicIp = extractFirstPublicIp(headers, rawIp)
   if (!publicIp) return undefined
 
   try {
