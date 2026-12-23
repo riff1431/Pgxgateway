@@ -42,6 +42,7 @@ import {
 } from '../services/bridgeAlert.service.js'
 import { getEnabledBridgesForMerchant, isBridgeAllowedForMerchant } from '../utils/gatewayRules.js'
 import { classifyFailedTransaction } from '../utils/transactionStatus.js'
+import { checkStripeCountryEligibility, isStripeBridgeProfile } from '../utils/stripeCountryGuard.js'
 
 export interface BridgeCheckoutParams {
   amount: number
@@ -55,6 +56,9 @@ export interface BridgeCheckoutParams {
   city?: string
   zip?: string
   ipAddress?: string
+  customerIp?: string
+  isBrowserCheckout?: boolean
+  geoHeaders?: Record<string, string | string[] | undefined>
   frontendOrigin?: string
   marketingConsent?: boolean
   consentTextVersion?: string
@@ -250,6 +254,32 @@ export async function executeBridgeCheckoutForMerchant(
   } else {
     const enabledBridges = getEnabledBridgesForMerchant(merchant, resellerDefaultBridge)
     assignedBridgeKey = enabledBridges[0]?.id || 'marketplace'
+  }
+
+  if (isStripeBridgeProfile(assignedBridgeKey)) {
+    const countryCfgDoc = await SystemConfig.findOne().select('stripeRotator').lean()
+    const countryCheck = checkStripeCountryEligibility({
+      explicitCountry: params.country,
+      explicitCustomerIp: params.customerIp,
+      headers: params.geoHeaders,
+      requestIp: params.ipAddress,
+      checkRequestGeo: Boolean(params.isBrowserCheckout),
+      rotatorCfg: countryCfgDoc?.stripeRotator,
+    })
+    if (!countryCheck.allowed) {
+      console.warn(
+        `[Checkout] Blocked Stripe checkout for merchant ${merchant.refId} due to restricted country: ${countryCheck.country}`
+      )
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          success: false,
+          code: 'STRIPE_COUNTRY_BLOCKED',
+          message: countryCheck.message,
+        },
+      }
+    }
   }
 
   const effectiveMode: 'test' | 'live' =
@@ -1129,6 +1159,14 @@ export async function initiateCheckout(req: Request, res: Response, next: NextFu
       city: typeof city === 'string' ? city : undefined,
       zip: typeof zip === 'string' ? zip : undefined,
       ipAddress: clientIp || undefined,
+      customerIp:
+        typeof req.body?.customerIp === 'string' && req.body.customerIp.trim()
+          ? req.body.customerIp.trim()
+          : undefined,
+      isBrowserCheckout: Boolean(
+        req.headers.origin || req.headers['sec-fetch-site'] || req.headers['sec-ch-ua']
+      ),
+      geoHeaders: req.headers as Record<string, string | string[] | undefined>,
       frontendOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       marketingConsent: marketingConsent === true,
       consentTextVersion: typeof consentTextVersion === 'string' ? consentTextVersion : undefined,

@@ -256,6 +256,8 @@ export async function initiatePaymentLinkCheckout(req: Request, res: Response, n
       consentTextVersion: typeof consentTextVersion === 'string' ? consentTextVersion : undefined,
       leadSource: 'payment_link',
       ipAddress: clientIp || undefined,
+      isBrowserCheckout: true,
+      geoHeaders: req.headers as Record<string, string | string[] | undefined>,
       frontendOrigin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       productName: link.title,
       successUrl,

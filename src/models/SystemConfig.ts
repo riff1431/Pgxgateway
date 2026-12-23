@@ -81,6 +81,9 @@ export interface IStripeRotatorConfig {
   healthMonitorEnabled?: boolean
   alertEmail?: string
   alertCooldownMinutes?: number
+  countryBlockingEnabled?: boolean
+  blockedCountries?: string[]
+  countryBlockMessage?: string
 }
 
 export interface IWalletBridgeConfig {
@@ -276,7 +279,7 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
     stripeRotator: {
       enabled: { type: Boolean, default: true },
       failoverEnabled: { type: Boolean, default: true },
-      enabledBuiltInBridges: { type: [String], default: ['leads'] },
+      enabledBuiltInBridges: { type: [String], default: ['marketplace', 'leads'] },
       builtInWeights: {
         type: Schema.Types.Mixed,
         default: { marketplace: 1, leads: 1, zenvora: 1 },
@@ -309,6 +312,14 @@ const SystemConfigSchema = new Schema<ISystemConfig>(
       healthMonitorEnabled: { type: Boolean, default: true },
       alertEmail: { type: String, default: 'Register@pgxgateway.com', trim: true },
       alertCooldownMinutes: { type: Number, default: 30, min: 5, max: 1440 },
+      countryBlockingEnabled: { type: Boolean, default: true },
+      blockedCountries: { type: [String], default: undefined },
+      countryBlockMessage: {
+        type: String,
+        default:
+          'Your country is not approved to use Stripe for credit card payments. Please ask host for another payment method.',
+        trim: true,
+      },
     },
     payeasy: {
       enabled: { type: Boolean, default: false },

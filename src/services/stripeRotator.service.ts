@@ -8,6 +8,12 @@ import {
   type ISystemConfig,
 } from '../models/SystemConfig.js'
 import { verifyTimingSafeSecret } from './walletBridge.service.js'
+import {
+  DEFAULT_STRIPE_BLOCKED_COUNTRIES,
+  DEFAULT_STRIPE_COUNTRY_BLOCK_MESSAGE,
+  normalizeBlockedCountryCodes,
+  resolveEffectiveStripeCountryBlockConfig,
+} from '../utils/stripeCountryGuard.js'
 
 export type BuiltInStripeBridgeId = 'marketplace' | 'leads' | 'zenvora'
 
@@ -94,6 +100,9 @@ export interface SerializedStripeRotatorSettings {
   healthMonitorEnabled: boolean
   alertEmail: string
   alertCooldownMinutes: number
+  countryBlockingEnabled: boolean
+  blockedCountries: string[]
+  countryBlockMessage: string
   enabledBuiltInBridges: BuiltInStripeBridgeId[]
   builtInWeights: Record<BuiltInStripeBridgeId, number>
   builtInStatus: Record<
@@ -193,7 +202,7 @@ function getNormalizedBuiltInWeights(raw?: Record<string, number>): Record<Built
 }
 
 function getNormalizedEnabledBuiltIns(raw?: string[]): BuiltInStripeBridgeId[] {
-  if (!Array.isArray(raw)) return ['leads']
+  if (!Array.isArray(raw)) return ['marketplace', 'leads']
   const out: BuiltInStripeBridgeId[] = []
   for (const item of raw) {
     const id = String(item || '').trim().toLowerCase()
@@ -267,7 +276,9 @@ export function resolveRotatorPool(
   const rot = sysCfg?.stripeRotator
   const enabled = rot?.enabled ?? true
   const failoverEnabled = rot?.failoverEnabled ?? true
-  const enabledBuiltIns = rot ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges) : (['leads'] as BuiltInStripeBridgeId[])
+  const enabledBuiltIns = rot
+    ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges)
+    : (['marketplace', 'leads'] as BuiltInStripeBridgeId[])
   const weights = getNormalizedBuiltInWeights(rot?.builtInWeights)
 
   const pool: RotatorTargetBridge[] = []
@@ -551,7 +562,7 @@ export function serializeStripeRotatorSettings(
   const failoverEnabled = rot?.failoverEnabled ?? true
   const enabledBuiltInBridges = rot
     ? getNormalizedEnabledBuiltIns(rot.enabledBuiltInBridges)
-    : (['leads'] as BuiltInStripeBridgeId[])
+    : (['marketplace', 'leads'] as BuiltInStripeBridgeId[])
   const builtInWeights = getNormalizedBuiltInWeights(rot?.builtInWeights)
 
   const builtInStatus = {} as SerializedStripeRotatorSettings['builtInStatus']
@@ -606,6 +617,8 @@ export function serializeStripeRotatorSettings(
     isCustom: p.isCustom,
   }))
 
+  const countryBlocking = resolveEffectiveStripeCountryBlockConfig(rot)
+
   return {
     enabled,
     failoverEnabled,
@@ -616,6 +629,9 @@ export function serializeStripeRotatorSettings(
       typeof rot?.alertCooldownMinutes === 'number' && !isNaN(rot.alertCooldownMinutes) && rot.alertCooldownMinutes >= 5
         ? Math.min(1440, Math.round(rot.alertCooldownMinutes))
         : 30,
+    countryBlockingEnabled: countryBlocking.enabled,
+    blockedCountries: countryBlocking.blockedCountries,
+    countryBlockMessage: countryBlocking.blockMessage,
     enabledBuiltInBridges,
     builtInWeights,
     builtInStatus,
@@ -632,7 +648,7 @@ export function applyStripeRotatorSettingsUpdate(
   const curFailover = existing?.failoverEnabled ?? true
   const curBuiltIns = existing
     ? getNormalizedEnabledBuiltIns(existing.enabledBuiltInBridges)
-    : (['leads'] as BuiltInStripeBridgeId[])
+    : (['marketplace', 'leads'] as BuiltInStripeBridgeId[])
   const curWeights = getNormalizedBuiltInWeights(existing?.builtInWeights)
   const curCustom = Array.isArray(existing?.customBridges) ? existing.customBridges : []
   const existingById = new Map(curCustom.map((c) => [c.id.toLowerCase(), c]))
@@ -731,6 +747,19 @@ export function applyStripeRotatorSettingsUpdate(
       ? Number(incoming.alertCooldownMinutes)
       : Number(existing?.alertCooldownMinutes ?? 30)
   const nextCooldown = !isNaN(rawCooldown) && rawCooldown >= 5 ? Math.min(1440, Math.round(rawCooldown)) : 30
+  const curCountryCfg = resolveEffectiveStripeCountryBlockConfig(existing)
+  const nextCountryBlockingEnabled =
+    typeof incoming.countryBlockingEnabled === 'boolean'
+      ? incoming.countryBlockingEnabled
+      : curCountryCfg.enabled
+  const nextBlockedCountries =
+    incoming.blockedCountries !== undefined
+      ? normalizeBlockedCountryCodes(incoming.blockedCountries)
+      : existing?.blockedCountries ?? [...DEFAULT_STRIPE_BLOCKED_COUNTRIES]
+  const nextCountryBlockMessage =
+    typeof incoming.countryBlockMessage === 'string'
+      ? incoming.countryBlockMessage.trim().slice(0, 500) || DEFAULT_STRIPE_COUNTRY_BLOCK_MESSAGE
+      : curCountryCfg.blockMessage
 
   return {
     config: {
@@ -750,6 +779,9 @@ export function applyStripeRotatorSettingsUpdate(
           : existing?.healthMonitorEnabled ?? true,
       alertEmail: nextAlertEmail || 'Register@pgxgateway.com',
       alertCooldownMinutes: nextCooldown,
+      countryBlockingEnabled: nextCountryBlockingEnabled,
+      blockedCountries: nextBlockedCountries,
+      countryBlockMessage: nextCountryBlockMessage,
     },
   }
 }

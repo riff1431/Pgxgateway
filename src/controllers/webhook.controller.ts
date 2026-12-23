@@ -31,6 +31,7 @@ import {
 import { parseOfferRateString, resolveGatewaySettlementTerms } from '../utils/gatewayRules.js'
 import { addBusinessDays, resolveTransactionFeeBreakdown } from '../utils/ledgerMath.js'
 import { classifyFailedTransaction } from '../utils/transactionStatus.js'
+import { resolveEffectiveStripeCountryBlockConfig } from '../utils/stripeCountryGuard.js'
 
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   const signature = req.headers['stripe-signature'] as string | undefined
@@ -509,10 +510,12 @@ export async function getBridgeStripeConfig(req: Request, res: Response): Promis
     }
 
     const entry = sysCfg?.ecomBridges?.[bridgeProfile]
+    const stripeCountryBlocking = resolveEffectiveStripeCountryBlockConfig(sysCfg?.stripeRotator)
 
     res.status(200).json({
       success: true,
       bridgeProfile,
+      stripeCountryBlocking,
       stripe: {
         testPublishableKey: entry?.testPublishableKey || '',
         testSecretKey: entry?.testSecretKey || '',
@@ -537,9 +540,12 @@ export async function getBridgeStripeConfig(req: Request, res: Response): Promis
     return
   }
 
+  const stripeCountryBlocking = resolveEffectiveStripeCountryBlockConfig(sysCfg?.stripeRotator)
+
   res.status(200).json({
     success: true,
     bridgeProfile: customBridge.id,
+    stripeCountryBlocking,
     stripe: {
       testPublishableKey: customBridge.testPublishableKey || '',
       testSecretKey: customBridge.testSecretKey || '',
